@@ -91,6 +91,69 @@ func lastWeightFor(memberID string) float64 {
 	return w
 }
 
+// maxWeightDrift 判定「临时/他人数据」的体重偏差阈值（kg）。
+// 同一个人的体重短期波动不可能超过 3kg；超过基本是半踩、下秤过渡
+// 或别人踩了，这类记录不入库、也不算到该成员头上。
+const maxWeightDrift = 3.0
+
+// trustedWeightFor 取该成员最近若干条体重的中位数作为可信基准。
+// 用中位数而非最后一条，避免某次漏网的异常值污染后续判断。
+func trustedWeightFor(memberID string) float64 {
+	f, err := os.Open(logFile)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	var vals []float64
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var rec map[string]interface{}
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			continue
+		}
+		if rec["member_id"] != memberID {
+			continue
+		}
+		if w, ok := toFloat(rec["weight_kg"]); ok && w > 2 {
+			vals = append(vals, w)
+		}
+	}
+	if len(vals) == 0 {
+		return 0
+	}
+	// 只取最近 5 条求中位数
+	if len(vals) > 5 {
+		vals = vals[len(vals)-5:]
+	}
+	sort.Float64s(vals)
+	return vals[len(vals)/2]
+}
+
+// plausibleWeight 判断新体重是否可信。返回 (是否可信, 可信基准)。
+// 没有历史基准时（首次测量）一律接受。
+func plausibleWeight(memberID string, w float64) (bool, float64) {
+	if w <= 2 {
+		return false, 0
+	}
+	base := trustedWeightFor(memberID)
+	if base <= 0 {
+		return true, 0
+	}
+	diff := w - base
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > maxWeightDrift {
+		return false, base
+	}
+	return true, base
+}
+
 func lastWeightAndTime(memberID string) (float64, string) {
 	f, err := os.Open(logFile)
 	if err != nil {
@@ -428,8 +491,19 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 		drainNotify() // 最后再收一次
 		rec := buildRecord(weights, adcs, member, mac)
 		if rec != nil {
-			records = append(records, rec)
-			logf("第 %d 次记录: %vkg", round+1, rec["weight_kg"])
+			if w, ok := toFloat(rec["weight_kg"]); ok {
+				// 合理性过滤：与历史体重差异过大的是过渡/他人数据，不入库
+				if good, base := plausibleWeight(member.ID, w); !good {
+					logf("第 %d 次 %.2fkg 与可信体重 %.2fkg 差异超 %.1fkg，判定临时数据丢弃",
+						round+1, w, base, maxWeightDrift)
+				} else {
+					records = append(records, rec)
+					logf("第 %d 次记录: %vkg", round+1, rec["weight_kg"])
+				}
+			} else {
+				records = append(records, rec)
+				logf("第 %d 次记录: %vkg", round+1, rec["weight_kg"])
+			}
 		}
 		time.Sleep(2 * time.Second)
 	}
