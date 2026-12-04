@@ -27,7 +27,7 @@
 | 运行方式 | 静态二进制直接跑在路由器宿主 | PC 上跑脚本，或 Docker 容器 |
 | BLE 依赖 | 直接调 BlueZ DBus（godbus/dbus/v5），无 Python 运行时 | bleak |
 | 常驻监听 | 是，开机自启式长期运行 | 需 Docker `--restart unless-stopped` |
-| Web 页面 | 内嵌 HTTP 服务（8099），含成员配置 API | 同端口页面，无配置 API |
+| Web 页面 | 内嵌 HTTP 服务（8099），含成员配置 API、电量显示 | 同端口页面，无配置 API、无电量显示 |
 | LuCI 集成 | 支持（`deploy_luci.py`） | 无 |
 | 适用 | 想长期无人值守部署 | 想在 PC 上实验、抓包、研究协议 |
 
@@ -178,6 +178,8 @@ Docker 常驻部署见 `python-legacy/deploy/`（需 Docker + 宿主蓝牙 DBus�
 ```
 
 网页的差值 = 本次体重 − 同一成员上次体重，本地计算。
+
+`battery` 来自体重包的电量字节（D5 mode=2 时 `payload[10] & 0x7F`，单位 %），页面顶部徽章和数据表格都会显示。部分固件可能固定报 100%。
 
 ---
 
