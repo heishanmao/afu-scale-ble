@@ -30,6 +30,7 @@ const (
 	propsIface     = "org.freedesktop.DBus.Properties"
 	objMgrIface    = "org.freedesktop.DBus.ObjectManager"
 	propsChangedMember = "PropertiesChanged"
+	interfacesAddedMember = "InterfacesAdded"
 
 	writeUUID  = "0000ffb1-0000-1000-8000-00805f9b34fb"
 	notifyUUID = "0000ffb2-0000-1000-8000-00805f9b34fb"
@@ -47,6 +48,7 @@ type BLE struct {
 
 	mu         sync.Mutex
 	lastAdv    map[dbus.ObjectPath]time.Time // 设备最后一次广播（RSSI 变化）时间
+	lastRSSI   map[dbus.ObjectPath]int16     // 上次读到的 RSSI，用于主循环主动探测广播
 	sigCh      chan *dbus.Signal
 	notifyCh   chan []byte                    // 当前订阅的 notify 数据
 	notifyPath dbus.ObjectPath                // 当前订阅的 characteristic 路径
@@ -63,6 +65,7 @@ func NewBLE(targetMAC string) (*BLE, error) {
 		targetMAC: strings.ToLower(targetMAC),
 		nameHint:  "afu-wl",
 		lastAdv:   make(map[dbus.ObjectPath]time.Time),
+		lastRSSI:  make(map[dbus.ObjectPath]int16),
 		sigCh:     make(chan *dbus.Signal, 256),
 		notifyCh:  make(chan []byte, 256),
 	}
@@ -70,7 +73,15 @@ func NewBLE(targetMAC string) (*BLE, error) {
 		dbus.WithMatchInterface(propsIface),
 		dbus.WithMatchMember(propsChangedMember),
 	); err != nil {
-		return nil, fmt.Errorf("AddMatchSignal 失败: %w", err)
+		return nil, fmt.Errorf("AddMatchSignal(PropertiesChanged) 失败: %w", err)
+	}
+	// 关键：秤睡眠时 BlueZ 会移除设备对象，踩醒后重新创建并发 InterfacesAdded。
+	// 只监听 PropertiesChanged 会漏掉「对象重新出现」这一刻，导致误判为没广播。
+	if err := b.conn.AddMatchSignal(
+		dbus.WithMatchInterface(objMgrIface),
+		dbus.WithMatchMember(interfacesAddedMember),
+	); err != nil {
+		return nil, fmt.Errorf("AddMatchSignal(InterfacesAdded) 失败: %w", err)
 	}
 	b.conn.Signal(b.sigCh)
 	go b.consumeSignals()
@@ -94,6 +105,7 @@ func NewBLE(targetMAC string) (*BLE, error) {
 
 func (b *BLE) Close() {
 	_ = b.conn.RemoveMatchSignal(dbus.WithMatchInterface(propsIface), dbus.WithMatchMember(propsChangedMember))
+	_ = b.conn.RemoveMatchSignal(dbus.WithMatchInterface(objMgrIface), dbus.WithMatchMember(interfacesAddedMember))
 	b.conn.RemoveSignal(b.sigCh)
 	b.conn.Close()
 }
@@ -101,6 +113,25 @@ func (b *BLE) Close() {
 // consumeSignals 处理 PropertiesChanged：更新广播时间戳 + 转发 notify 数据
 func (b *BLE) consumeSignals() {
 	for sig := range b.sigCh {
+		// ObjectManager.InterfacesAdded：设备对象重新出现（秤被踩醒）。
+		// Body: [ObjectPath, map[iface]map[prop]Variant]
+		if sig.Name == objMgrIface+"."+interfacesAddedMember && len(sig.Body) >= 2 {
+			path, ok := sig.Body[0].(dbus.ObjectPath)
+			if !ok {
+				continue
+			}
+			ifaces, ok := sig.Body[1].(map[string]map[string]dbus.Variant)
+			if !ok {
+				continue
+			}
+			if _, isDev := ifaces[deviceIface]; isDev {
+				b.mu.Lock()
+				b.lastAdv[path] = time.Now()
+				b.mu.Unlock()
+				logf("  秤设备对象重新出现（InterfacesAdded）: %s", path)
+			}
+			continue
+		}
 		if len(sig.Body) < 2 {
 			continue
 		}
@@ -187,10 +218,31 @@ func (b *BLE) findDevice(objects map[dbus.ObjectPath]managedObject) (dbus.Object
 			continue
 		}
 		connected := variantBool(dev["Connected"])
+		if connected {
+			return path, true, false
+		}
+
+		// 主动读一次 RSSI。BlueZ 收到广播会刷新 RSSI；若相比上次有变化，
+		// 说明设备刚刚发过广播。这样即使漏掉所有 DBus 信号也能发现秤。
+		devObj := b.conn.Object(bluezService, path)
+		var rssi int16
+		if err := callTimeout(devObj, propsIface+".Get", 2*time.Second,
+			deviceIface, "RSSI").Store(&rssi); err == nil {
+			b.mu.Lock()
+			prev, seen := b.lastRSSI[path]
+			if !seen || rssi != prev {
+				b.lastRSSI[path] = rssi
+				b.lastAdv[path] = time.Now()
+			}
+			last := b.lastAdv[path]
+			b.mu.Unlock()
+			return path, false, time.Since(last) < 12*time.Second
+		}
+
 		b.mu.Lock()
 		last := b.lastAdv[path]
 		b.mu.Unlock()
-		return path, connected, time.Since(last) < 8*time.Second
+		return path, false, time.Since(last) < 12*time.Second
 	}
 	return "", false, false
 }
@@ -200,19 +252,24 @@ func (b *BLE) ConnectDevice(path dbus.ObjectPath) error {
 	dev := b.conn.Object(bluezService, path)
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			time.Sleep(1500 * time.Millisecond)
-		}
-		call := callTimeout(dev, deviceIface+".Connect", 20*time.Second)
+		// 每次重试都确保 discovery 已停止：扫描中 Connect 会被 BlueZ 直接 abort
+		// （le-connection-abort-by-local）。秤广播窗口只有几秒，不能拖到 20s。
+		b.setDiscovery(false)
+		time.Sleep(400 * time.Millisecond)
+		call := callTimeout(dev, deviceIface+".Connect", 10*time.Second)
 		err := call.Err
 		if err == nil || strings.Contains(err.Error(), "AlreadyConnected") {
 			return nil
 		}
+		// 设备对象消失（秤睡了）没必要再重试同样的路径
+		if strings.Contains(err.Error(), "doesn't exist") || strings.Contains(err.Error(), "UnknownObject") {
+			return err
+		}
 		lastErr = err
 		logf("  连接尝试 %d/3 失败: %v", attempt+1, err)
 		// 半连接状态需先断开再重试
-		_ = callTimeout(dev, deviceIface+".Disconnect", 5*time.Second)
-		time.Sleep(800 * time.Millisecond)
+		_ = callTimeout(dev, deviceIface+".Disconnect", 3*time.Second)
+		time.Sleep(500 * time.Millisecond)
 	}
 	return lastErr
 }
