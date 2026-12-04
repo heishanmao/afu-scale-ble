@@ -35,9 +35,34 @@ table{border-collapse:collapse;width:100%;font-size:13px}th,td{border-bottom:1px
 .cfg-btn.ghost{background:#fff;color:#2563eb}
 .cfg-btn.danger{background:#fff;color:#c62828;border-color:#c62828}
 .cfg-msg{font-size:12px;margin-left:8px}.cfg-msg.ok{color:#0a8f4d}.cfg-msg.err{color:#c62828}
+.i-head{font-size:15px;font-weight:500;margin:0 0 4px}
+.i-params{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:10px 0 14px;font-size:12px;color:#888}
+.i-params select,.i-params input{padding:3px 6px;border:1px solid #ddd;border-radius:4px;font-size:12px;color:#222;background:#fff}
+.i-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.i-cell{background:#f7f9fc;border-radius:8px;padding:11px 13px}
+.i-label{font-size:12px;color:#888}
+.i-val{font-size:21px;font-weight:500;margin:3px 0}
+.i-unit{font-size:12px;color:#999;margin-left:3px}
+.i-sub{font-size:11px;color:#999;line-height:1.4}
+.i-note{font-size:11px;color:#aaa;margin-top:12px;line-height:1.5}
 </style></head><body>
-<h1>体脂秤实时数据</h1><p class="note">R28S 常驻监听 · Go 版 · 踩一下秤即自动记录 · <a href="/api/data">原始数据</a> · <span style="color:#aaa">Go v3 含电量显示</span></p>
+<h1>体脂秤实时数据</h1><p class="note">R28S 常驻监听 · Go 版 · 踩一下秤即自动记录 · <a href="/api/data">原始数据</a> · <span style="color:#aaa">Go v4 含数据洞察</span></p>
 <div class="card"><div class="chart"><canvas id="c"></canvas></div><div style="margin-top:8px">秤电量：<span id="battery" class="badge">--</span><span class="note" id="batNote"></span></div></div>
+<div class="card">
+ <div class="i-head">数据洞察 <span class="note">基于最新一次完整测量</span></div>
+ <div class="i-params">
+  成员 <select id="iMember" onchange="renderInsight()"></select>
+  活动量 <select id="iAct" onchange="renderInsight()">
+   <option value="1.2">久坐（几乎不运动）</option>
+   <option value="1.375" selected>轻度活动（每周 1-3 天）</option>
+   <option value="1.55">中度运动（每周 3-5 天）</option>
+   <option value="1.725">高强度（每周 6-7 天）</option>
+  </select>
+  目标体脂 <input id="iTargetBf" type="number" min="5" max="40" value="15" onchange="renderInsight()"> %
+ </div>
+ <div class="i-grid" id="iGrid"></div>
+ <div class="i-note" id="iNote"></div>
+</div>
 <div class="card"><table><thead><tr><th>时间</th><th>成员</th><th>体重(kg)</th><th>差值(kg)</th><th>阻抗(Ω)</th><th>体脂(%)</th><th>BMI</th><th>电量</th></tr></thead><tbody id="tb"></tbody></table></div>
 <div class="card">
  <div class="cfg-toggle" onclick="toggleCfg()">⚙ 成员配置（修改信息 / 添加家人）</div>
@@ -71,6 +96,87 @@ const STEPS=[
  {k:'battery', label:'秤电量', unit:'%', get:(r)=>r.battery,
     sub:(r)=>r.battery>=50?'电量充足':r.battery>=20?'电量偏低':'电量不足，请更换电池'}
 ];
+// ===== 数据洞察：派生指标（全部基于已有数据，前端计算）=====
+let allRows=[], allMembers=[];
+function ageFromBirth(birth){
+ if(!birth)return 0;
+ const s=String(birth).replace(/[^\d]/g,'');
+ if(s.length<4)return 0;
+ const y=parseInt(s.slice(0,4));
+ const yyyy=new Date().getFullYear();
+ return yyyy-y;
+}
+function cell(label,val,unit,sub){
+ return '<div class="i-cell"><div class="i-label">'+label+'</div><div class="i-val">'+val+'<span class="i-unit">'+(unit||'')+'</span></div>'+(sub?'<div class="i-sub">'+sub+'</div>':'')+'</div>';
+}
+function renderInsight(){
+ const sel=document.getElementById('iMember');
+ const mid=sel.value|| (allRows[0]&&allRows[0].member_id);
+ if(!mid){document.getElementById('iGrid').innerHTML='';return;}
+ const mine=allRows.filter(x=>x.member_id===mid).slice().reverse(); // 正序：旧→新
+ if(!mine.length){document.getElementById('iGrid').innerHTML='';return;}
+ const m=allMembers.find(x=>x.id===mid)||{};
+ // 取最新一条有体脂估算的记录（年龄/身高也来自它的快照）
+ const withBf=mine.filter(x=>x.body_estimation).slice().reverse();
+ const r=withBf[0]||mine[mine.length-1];
+ const be=r.body_estimation||{};
+ const w=r.weight_kg;
+ const h=(r.profile_snapshot&&r.profile_snapshot.height)||m.height||0;
+ const age=(r.profile_snapshot&&r.profile_snapshot.age)||ageFromBirth(m.birth)||0;
+ const sex=(r.profile_snapshot&&r.profile_snapshot.sex)||m.sex||'male';
+ const male=sex==='male';
+ const hm=h/100, h2=hm*hm;
+ const act=parseFloat(document.getElementById('iAct').value)||1.375;
+ const targetBf=Math.max(5,Math.min(40,parseFloat(document.getElementById('iTargetBf').value)||15));
+ let html='';
+ // ① BMR / TDEE（Mifflin-St Jeor，硬数据）
+ if(w>0&&h>0&&age>0){
+  const bmr=Math.round(10*w+6.25*h-5*age+(male?5:-161));
+  html+=cell('基础代谢 BMR',bmr,'kcal/天','Mifflin-St Jeor 公式');
+  html+=cell('每日消耗 TDEE',Math.round(bmr*act),'kcal/天','BMR × 活动系数 '+act);
+  const idealLo=18.5*h2, idealHi=23.9*h2;
+  html+=cell('理想体重区间',idealLo.toFixed(1)+'–'+idealHi.toFixed(1),'kg','按 BMI 18.5–23.9 反推');
+ }else{
+  html+=cell('基础代谢 BMR','—','','缺身高/年龄，请在成员配置补全');
+ }
+ // ② FFMI 去脂指数
+ const ffm=be.fat_free_mass_kg;
+ if(ffm&&h2>0){
+  const ffmi=ffm/h2;
+  const tag= male ? (ffmi<17?'偏低':ffmi<=21?'正常范围':ffmi<=25?'肌肉发达':'>25 偏高') : (ffmi<14?'偏低':ffmi<=17?'正常范围':ffmi<=20?'肌肉发达':'>20 偏高');
+  html+=cell('去脂指数 FFMI',ffmi.toFixed(1),'',tag+'（用去脂体重算）');
+ }
+ // ③ 目标体重（按目标体脂率、去脂体重不变反推）
+ if(ffm&&ffm>0){
+  const targetW=ffm/(1-targetBf/100);
+  const diff=targetW-w;
+  const sub=diff>0.2?('需增加约 '+diff.toFixed(1)+'kg（以增肌为主）'):diff<-0.2?('需减少约 '+(-diff).toFixed(1)+'kg（以减脂为主）'):'已接近目标体重';
+  html+=cell('目标体重',targetW.toFixed(1),'kg','按目标体脂 '+targetBf+'% 反推');
+  html+=cell('距目标',(diff>0?'+':'')+diff.toFixed(1),'kg',sub);
+ }
+ // ④ 营养建议
+ if(ffm&&ffm>0) html+=cell('蛋白质建议',Math.round(1.6*ffm),'g/天','按去脂体重 1.6g/kg');
+ if(w>0) html+=cell('饮水建议',(0.035*w).toFixed(1),'L/天','按体重 35ml/kg');
+ // ⑤ 趋势：7 日移动平均 + 周变化速率
+ if(mine.length>=2){
+  const last=mine[mine.length-1];
+  const t=new Date(last.time.replace('T',' ')+' CST').getTime();
+  const cutoff=t-7*86400000;
+  const recent=mine.filter(x=>{const tt=new Date(x.time.replace('T',' ')+' CST').getTime();return tt>=cutoff&&x.weight_kg>2;});
+  if(recent.length){
+   const avg=recent.reduce((a,b)=>a+b.weight_kg,0)/recent.length;
+   html+=cell('近 7 日均重',avg.toFixed(2),'kg',recent.length+' 次测量均值（平滑水分波动）');
+  }
+  const older=mine.filter(x=>{const tt=new Date(x.time.replace('T',' ')+' CST').getTime();return tt<cutoff&&x.weight_kg>2;});
+  if(recent.length&&older.length){
+   const oldAvg=older[older.length-1].weight_kg;
+   const rate=(last.weight_kg-oldAvg)/7*7;
+   html+=cell('周变化速率',(rate>0?'+':'')+rate.toFixed(2),'kg/周','以 7 天前读数对比');
+  }
+ }
+ document.getElementById('iGrid').innerHTML=html;
+ document.getElementById('iNote').innerHTML='BMR / TDEE / 理想体重区间基于体重·身高·年龄·性别（硬数据），可信度高；FFMI 用到去脂体重、目标体重与营养建议依赖 BIA 体脂估算，带一定误差。趋势类需积累多天数据才稳。';
+}
 function showResult(r){
  const box=document.getElementById('result');
  const steps=STEPS.filter(s=>{const v=s.get(r); return v!==undefined&&v!==null;});
@@ -90,6 +196,12 @@ function showResult(r){
 }
 async function load(){
  const r=await fetch('/api/data'); const d=await r.json();
+ allRows=d.rows.slice(); allMembers=d.members||[];
+ const msel=document.getElementById('iMember');
+ const prev=msel.value;
+ msel.innerHTML=allMembers.map(m=>'<option value=+m.id+>'+m.name+'</option>').join('')||'<option value=>无成员</option>';
+ if(prev&&allMembers.some(m=>m.id===prev))msel.value=prev;
+ renderInsight();
  const rows=d.rows.slice().reverse();
  rows.forEach((x,i)=>{
    let prev=null;
