@@ -48,6 +48,7 @@ table{border-collapse:collapse;width:100%;font-size:13px}th,td{border-bottom:1px
 </style></head><body>
 <h1>体脂秤实时数据</h1><p class="note">R28S 常驻监听 · Go 版 · 踩一下秤即自动记录 · <a href="/api/data">原始数据</a> · <span style="color:#aaa">Go v4 含数据洞察</span></p>
 <div class="card"><div class="chart"><canvas id="c"></canvas></div><div style="margin-top:8px">秤电量：<span id="battery" class="badge">--</span><span class="note" id="batNote"></span></div></div>
+<div class="card"><div class="i-head">体脂与肌肉趋势 <span class="note">仅统计有阻抗数据的记录</span></div><div class="chart" style="margin-top:8px"><canvas id="c2"></canvas></div></div>
 <div class="card">
  <div class="i-head">数据洞察 <span class="note">基于最新一次完整测量</span></div>
  <div class="i-params">
@@ -84,7 +85,7 @@ table{border-collapse:collapse;width:100%;font-size:13px}th,td{border-bottom:1px
  <div class="dots" id="rdots"></div>
 </div></div>
 <script>
-let chart=null, lastTime=null, timer=null;
+let chart=null, chart2=null, lastTime=null, timer=null, lastChartSig=null;
 const STEPS=[
  {k:'weight_kg', label:'体重', unit:'kg', get:(r)=>r.weight_kg, sub:(r)=>r.stable?'读数已稳定':'测量中'},
  {k:'weight_delta', label:'体重差值', unit:'kg', get:(r)=>r.weight_delta,
@@ -220,10 +221,26 @@ async function load(){
   el.className='badge'+(batRow.battery<20?' low':'');
   document.getElementById('batNote').textContent='（'+batRow.time+' 读数）';
  }
- const labels=rows.map(x=>x.time.slice(5,16));
- if(chart)chart.destroy();
- chart=new Chart(document.getElementById('c'),{type:'line',data:{labels,datasets:[{label:'体重 kg',data:rows.map(x=>x.weight_kg),borderColor:'#2563eb',tension:.3,pointRadius:4}]},
-  options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom'}}}});
+ // 数据指纹：只有真正新增/数据变化时才重建图表，避免每 3 秒闪动重绘
+ const sig=JSON.stringify(d.rows.map(x=>[x.time,x.weight_kg,x.body_estimation&&x.body_estimation.body_fat_percent,x.body_estimation&&x.body_estimation.muscle_percent]));
+ if(sig!==lastChartSig){
+  lastChartSig=sig;
+  const labels=rows.map(x=>x.time.slice(5,16));
+  if(chart)chart.destroy();
+  chart=new Chart(document.getElementById('c'),{type:'line',data:{labels,datasets:[{label:'体重 kg',data:rows.map(x=>x.weight_kg),borderColor:'#2563eb',tension:.3,pointRadius:4}]},
+   options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom'}}}});
+  // 体脂/肌肉趋势：只取有阻抗数据的记录，按时间正序
+  const br=rows.filter(x=>x.body_estimation&&x.body_estimation.body_fat_percent!=null).slice().reverse();
+  if(chart2)chart2.destroy();
+  chart2=new Chart(document.getElementById('c2'),{type:'line',data:{
+   labels:br.map(x=>x.time.slice(5,16)),
+   datasets:[
+    {label:'体脂率 %',data:br.map(x=>x.body_estimation.body_fat_percent),borderColor:'#e07b39',backgroundColor:'#e07b39',tension:.3,pointRadius:3},
+    {label:'肌肉率 %',data:br.map(x=>x.body_estimation.muscle_percent),borderColor:'#2e9e6b',backgroundColor:'#2e9e6b',tension:.3,pointRadius:3}
+   ]},
+   options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom'}},scales:{y:{ticks:{callback:(v)=>v+'%'}}}}});
+ }
+
  if(rows.length){const t=rows[0].time; if(lastTime!==null && t!==lastTime) showResult(rows[0]); lastTime=t;}
 }
 // ===== 成员配置 =====
