@@ -1,0 +1,512 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/godbus/dbus/v5"
+)
+
+const (
+	dataDir     = "/root/afu-scale/data"
+	logFile     = "/root/afu-scale/data/measurements.jsonl"
+	profilesFile = "/root/afu-scale/data/profiles.json"
+	rawFile     = "/root/afu-scale/data/raw_packets.jsonl"
+
+	targetMAC   = "aa:bb:cc:dd:ee:ff" // TODO: 改成你的秤 MAC
+	scanEvery   = 1500 * time.Millisecond
+	refractory  = 60 * time.Second
+	emptyCooldown = 180 * time.Second
+	maxMeasurements = 3
+	secondWait  = 90 * time.Second
+	logEvery    = 40
+)
+
+var logMu sync.Mutex
+
+// 固定东八区：这台设备始终在中国，不依赖进程的 TZ 环境变量
+var cst = time.FixedZone("CST", 8*3600)
+
+func nowLocal() time.Time { return time.Now().In(cst) }
+
+func logf(format string, args ...interface{}) {
+	logMu.Lock()
+	defer logMu.Unlock()
+	msg := fmt.Sprintf("[%s] %s\n", nowLocal().Format("15:04:05"), fmt.Sprintf(format, args...))
+	fmt.Print(msg)
+	if f, err := os.OpenFile("/root/afu-scale/goapp.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644); err == nil {
+		_, _ = f.WriteString(msg)
+		_ = f.Close()
+	}
+}
+
+type Member struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Sex     string `json:"sex"`
+	Birth   string `json:"birth"`
+	Age     int    `json:"age,omitempty"`
+	Height  float64 `json:"height"`
+	Address string `json:"address,omitempty"`
+	Example bool   `json:"example,omitempty"`
+}
+
+func ageOf(m Member) int {
+	if m.Birth != "" {
+		if a := ageFromBirth(m.Birth); a > 0 {
+			return a
+		}
+	}
+	if m.Age > 0 {
+		return m.Age
+	}
+	return 35
+}
+
+func loadMembers() []Member {
+	data, err := os.ReadFile(profilesFile)
+	if err != nil {
+		logf("读取 profiles.json 失败: %v", err)
+		return nil
+	}
+	var wrapper struct {
+		Members []Member `json:"members"`
+	}
+	if err := json.Unmarshal(data, &wrapper); err != nil {
+		logf("解析 profiles.json 失败: %v", err)
+		return nil
+	}
+	return wrapper.Members
+}
+
+// lastWeightFor 取该成员最近一次有效体重（>2kg）作为参考体重
+func lastWeightFor(memberID string) float64 {
+	w, _ := lastWeightAndTime(memberID)
+	return w
+}
+
+func lastWeightAndTime(memberID string) (float64, string) {
+	f, err := os.Open(logFile)
+	if err != nil {
+		return 0, ""
+	}
+	defer f.Close()
+	var lines []string
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
+	for sc.Scan() {
+		lines = append(lines, sc.Text())
+	}
+	// 第一轮：优先找该成员自己的最近体重
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) == "" {
+			continue
+		}
+		var rec map[string]interface{}
+		if err := json.Unmarshal([]byte(lines[i]), &rec); err != nil {
+			continue
+		}
+		if rec["member_id"] == memberID {
+			if wv, ok := toFloat(rec["weight_kg"]); ok && wv > 2 {
+				t, _ := rec["time"].(string)
+				return wv, t
+			}
+		}
+	}
+	// 兜底：该成员没有历史（新建成员 / 刚改过 id）时，退化用全局最近一次体重。
+	// 秤只有一台，避免参考体重=0 导致屏幕差值不显示。
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) == "" {
+			continue
+		}
+		var rec map[string]interface{}
+		if err := json.Unmarshal([]byte(lines[i]), &rec); err != nil {
+			continue
+		}
+		if wv, ok := toFloat(rec["weight_kg"]); ok && wv > 2 {
+			t, _ := rec["time"].(string)
+			return wv, t
+		}
+	}
+	return 0, ""
+}
+
+func saveRecord(rec map[string]interface{}) {
+	f, err := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		logf("写入记录失败: %v", err)
+		return
+	}
+	defer f.Close()
+	b, _ := json.Marshal(rec)
+	_, _ = f.Write(append(b, '\n'))
+	logf("已写入记录: %vkg / %v", rec["weight_kg"], rec["member_name"])
+}
+
+func appendRaw(hexStr string, length int) {
+	f, err := os.OpenFile(rawFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	rec := map[string]interface{}{
+		"t":   nowLocal().Format("2006-01-02T15:04:05.000"),
+		"hex": hexStr,
+		"len": length,
+	}
+	b, _ := json.Marshal(rec)
+	_, _ = f.Write(append(b, '\n'))
+}
+
+// buildRecord 从一轮的体重/阻抗事件生成记录（对齐 Python build_record）
+func buildRecord(weights []map[string]interface{}, adcs []map[string]interface{}, member Member, mac string) map[string]interface{} {
+	if len(weights) == 0 {
+		return nil
+	}
+	var candidates []map[string]interface{}
+	for _, w := range weights {
+		if wv, ok := toFloat(w["weight_kg"]); ok && wv > 2 {
+			candidates = append(candidates, w)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	finalW := candidates[len(candidates)-1]
+	for i := len(candidates) - 1; i >= 0; i-- {
+		if stable, ok := candidates[i]["stable"].(bool); ok && stable {
+			finalW = candidates[i]
+			break
+		}
+	}
+	var finalImp []interface{}
+	if len(adcs) > 0 {
+		if v, ok := adcs[len(adcs)-1]["impendences"]; ok {
+			finalImp, _ = v.([]interface{})
+		}
+	}
+	wv, _ := toFloat(finalW["weight_kg"])
+	rec := map[string]interface{}{
+		"time":       nowLocal().Format("2006-01-02T15:04:05"),
+		"source":     "r28s-ble",
+		"device":     mac,
+		"member_id":  member.ID,
+		"member_name": member.Name,
+		"profile_snapshot": map[string]interface{}{
+			"sex": member.Sex, "birth": member.Birth, "age": ageOf(member), "height": member.Height,
+		},
+		"weight_kg": roundTo(wv, 2),
+		"stable":    finalW["stable"],
+		"battery":   finalW["battery"],
+		"adcs":      nil,
+		"impedance": nil,
+	}
+	if len(adcs) > 0 {
+		rec["adcs"] = adcs[len(adcs)-1]["adcs"]
+	}
+	if len(finalImp) > 0 {
+		rec["impedance"] = finalImp
+	}
+	body := EstimateBodyComposition(wv, member.Height, ageOf(member), member.Sex, finalImp)
+	if body != nil && len(finalImp) > 0 {
+		rec["body_estimation"] = body
+		rec["bmi"] = roundTo(wv/((member.Height/100.0)*(member.Height/100.0)), 1)
+	} else if len(finalImp) == 0 {
+		rec["note"] = "阻抗未抓到（脚底过干或站姿），仅记录体重"
+	}
+	return rec
+}
+
+// measureSession 一次连接内连续测多次（对齐 Python measure_session）
+func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Member) []map[string]interface{} {
+	member := Member{ID: "me", Name: "Me", Sex: "male", Height: 170, Birth: "199001"}
+	found := false
+	for _, m := range members {
+		if strings.EqualFold(m.Address, mac) {
+			member = m
+			found = true
+			break
+		}
+	}
+	if !found && len(members) > 0 {
+		member = members[0]
+	}
+
+	proto := &Scale27Protocol{}
+	var weights []map[string]interface{}
+	var adcs []map[string]interface{}
+	stableSeen := false
+	liveWeightSeen := false
+	offScaleSeen := false
+	onScale := false
+
+	// 由于一个连接内多轮，用回调处理 notify
+	processNotify := func(raw []byte) {
+		appendRaw(strings.ToUpper(hexEncode(raw)), len(raw))
+		res := proto.Feed(raw)
+		for _, ev := range res.Events {
+			switch ev["kind"] {
+			case "weight":
+				wv, ok := toFloat(ev["weight_kg"])
+				if !ok || wv == 0 {
+					continue
+				}
+				weights = append(weights, ev)
+				if wv > 2 {
+					liveWeightSeen = true
+					onScale = true
+				} else if onScale && wv < 2 {
+					offScaleSeen = true
+				}
+				if st, ok := ev["stable"].(bool); ok && st && wv > 2 {
+					stableSeen = true
+				}
+			case "adc":
+				if arr, ok := ev["adcs"].([]float64); ok {
+					nonzero := false
+					for _, x := range arr {
+						if x > 1 {
+							nonzero = true
+						}
+					}
+					if nonzero {
+						// 转 []interface{} 便于 JSON
+						ifaces := make([]interface{}, len(arr))
+						for i, x := range arr {
+							ifaces[i] = x
+						}
+						ev2 := map[string]interface{}{}
+						for k, v := range ev {
+							ev2[k] = v
+						}
+						ev2["adcs"] = ifaces
+						if imp, ok := ev["impendences"].([]float64); ok {
+							impI := make([]interface{}, len(imp))
+							for i, x := range imp {
+								impI[i] = x
+							}
+							ev2["impendences"] = impI
+						}
+						adcs = append(adcs, ev2)
+					}
+				}
+			case "history":
+				// 只存原始包
+			case "unknown":
+				logf("  [未知包] %v", ev["payload"])
+			}
+		}
+	}
+
+	// 单 goroutine 主动 pump notify 队列，所有状态（weights/adcs/flags）都在本 goroutine，
+	// 避免后台 goroutine 写标志位、主 goroutine 读造成的数据竞争。
+	drainNotify := func() {
+		for {
+			select {
+			case raw := <-ble.notifyCh:
+				processNotify(raw)
+			default:
+				return
+			}
+		}
+	}
+
+	var records []map[string]interface{}
+	var notifyPath dbus.ObjectPath
+	notifyStarted := false
+	defer func() {
+		if notifyStarted {
+			ble.StopNotify(notifyPath)
+		}
+		ble.DisconnectDevice(devPath)
+	}()
+
+	if err := ble.ConnectDevice(devPath); err != nil {
+		logf("连接失败: %v", err)
+		return nil
+	}
+	logf("已连接 %s，等待站秤（成员: %s）...", mac, member.Name)
+
+	writePath, err := ble.findCharacteristic(devPath, writeUUID)
+	if err != nil {
+		logf("找 write characteristic 失败: %v", err)
+		return nil
+	}
+	notifyPath, err = ble.findCharacteristic(devPath, notifyUUID)
+	if err != nil {
+		logf("找 notify characteristic 失败: %v", err)
+		return nil
+	}
+	if err := ble.StartNotify(notifyPath); err != nil {
+		logf("启动 notify 失败: %v", err)
+		return nil
+	}
+	notifyStarted = true
+
+	deviceType := 39
+	protocolVer := 1
+	userAge := ageOf(member)
+	refWeight := lastWeightFor(member.ID)
+	sendProfile := func(ref float64) {
+		user := UserInfo{Age: userAge, Height: int(member.Height), Sex: member.Sex, Unit: 0}
+		packets := encodeTimeAndUserInfo27(deviceType, protocolVer, user, ref, 0)
+		for _, p := range packets {
+			if err := ble.WriteValue(writePath, p); err != nil {
+				logf("下发资料失败: %v", err)
+			}
+			time.Sleep(80 * time.Millisecond)
+		}
+	}
+	sendProfile(refWeight)
+	logf("已下发用户资料（age=%d, 参考体重=%.2fkg）", userAge, refWeight)
+
+	for round := 0; round < maxMeasurements; round++ {
+		if round > 0 {
+			weights = nil
+			adcs = nil
+			stableSeen = false
+			liveWeightSeen = false
+			offScaleSeen = false
+			onScale = false
+			logf("保持连接，等待第 %d 次测量（%vs）...", round+1, int(secondWait.Seconds()))
+			// 先等人下秤（最多 10s）
+			waitUntil(&offScaleSeen, 10*time.Second, 50*time.Millisecond, drainNotify)
+			liveWeightSeen = false
+			ref := refWeight
+			if len(records) > 0 {
+				if v, ok := toFloat(records[len(records)-1]["weight_kg"]); ok {
+					ref = v
+				}
+			}
+			sendProfile(ref)
+			refWeight = ref
+			logf("已更新参考体重=%.2fkg（第 %d 次）", ref, round+1)
+		}
+
+		timeout := 30 * time.Second
+		if round > 0 {
+			timeout = secondWait
+		}
+		if !waitUntil(&liveWeightSeen, timeout, 50*time.Millisecond, drainNotify) {
+			if round == 0 {
+				logf("30s 内只有历史包，判定无人测量，断开让秤休眠")
+			} else {
+				logf("%vs 内没有再次站秤，断开让秤休眠", int(secondWait.Seconds()))
+			}
+			break
+		}
+		if !waitUntil(&stableSeen, 40*time.Second, 50*time.Millisecond, drainNotify) {
+			logf("等待体重稳定超时")
+		} else {
+			logf("体重已稳定，再等 18s 抓阻抗 ...")
+		}
+		// 最多等 18s 抓阻抗
+		deadline := time.Now().Add(18 * time.Second)
+		for len(adcs) == 0 && time.Now().Before(deadline) {
+			drainNotify()
+			time.Sleep(200 * time.Millisecond)
+		}
+		drainNotify() // 最后再收一次
+		rec := buildRecord(weights, adcs, member, mac)
+		if rec != nil {
+			records = append(records, rec)
+			logf("第 %d 次记录: %vkg", round+1, rec["weight_kg"])
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return records
+}
+
+// waitUntil 轮询等待 flag 变 true，每轮先 pump notify 队列
+func waitUntil(flag *bool, timeout, tick time.Duration, drain func()) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if *flag {
+			return true
+		}
+		drain()
+		time.Sleep(tick)
+	}
+	drain()
+	return *flag
+}
+
+func main() {
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		logf("创建 data 目录失败: %v", err)
+	}
+	// 默认 profiles
+	if _, err := os.Stat(profilesFile); os.IsNotExist(err) {
+		def := map[string]interface{}{"members": []map[string]interface{}{
+			{"id": "me", "name": "Me", "sex": "male", "birth": "199001", "height": 170, "address": "AA:BB:CC:DD:EE:FF"},
+		}}
+		b, _ := json.MarshalIndent(def, "", "  ")
+		_ = os.WriteFile(profilesFile, b, 0644)
+	}
+
+	// 启动 HTTP（展示层在 web.go）
+	go startHTTP()
+
+	ble, err := NewBLE(targetMAC)
+	if err != nil {
+		logf("BLE 初始化失败: %v", err)
+		select {}
+	}
+	defer ble.Close()
+
+	ble.setDiscovery(true)
+	logf("监听器启动，持续扫描体脂秤 ...")
+
+	lastSeen := time.Time{}
+	currentCooldown := refractory
+	ticks := 0
+	for {
+		objects, err := ble.getManagedObjects()
+		if err != nil {
+			logf("扫描异常: %v", err)
+			time.Sleep(2 * time.Second)
+			continue
+		}
+		ticks++
+		if ticks%logEvery == 0 {
+			logf("心跳：第 %d 轮扫描，共 %d 个 BLE 对象", ticks, len(objects))
+		}
+		devPath, connected, advertising := ble.findDevice(objects)
+		if devPath != "" && !connected && advertising && time.Since(lastSeen) > currentCooldown {
+			logf("发现秤 %s（广播中），开始测量", devPath)
+			// 关键：连接前先停止扫描。BlueZ 在 discovery 进行中收到 Connect
+			// 会因竞争直接 abort（le-connection-abort-by-local），必须与 bleak 一样先停再连。
+			ble.setDiscovery(false)
+			time.Sleep(300 * time.Millisecond)
+			recs := measureSession(ble, devPath, targetMAC, loadMembers())
+			// 测量结束（已断开）后恢复扫描
+			ble.setDiscovery(true)
+			lastSeen = time.Now()
+			if len(recs) > 0 {
+				// 排序后逐条写入
+				sort.SliceStable(recs, func(i, j int) bool {
+					ti, _ := recs[i]["time"].(string)
+					tj, _ := recs[j]["time"].(string)
+					return ti < tj
+				})
+				for _, rec := range recs {
+					saveRecord(rec)
+				}
+				currentCooldown = refractory
+				logf("本轮共记录 %d 次测量", len(recs))
+			} else {
+				currentCooldown = emptyCooldown
+				logf("本次无人测量，冷却 %vs 让秤睡眠省电", int(emptyCooldown.Seconds()))
+			}
+			// 不主动 RemoveDevice：保留缓存更稳，靠 RSSI 时间戳判断广播即可。
+			// 断开后 BlueZ 会自然更新设备状态。
+		}
+		time.Sleep(scanEvery)
+	}
+}

@@ -1,0 +1,210 @@
+# afu-scale-ble
+
+**蚂蚁阿福 × 沃莱（Welland / ICOMON）体脂秤 —— 蓝牙直读、本地记录、不上云。**
+
+绕过厂商 App，用 BLE 直接读取体重和阻抗，在本地用 BIA 公式估算体成分，数据存成 JSONL。可常驻跑在 OpenWrt 路由器上，人在秤上站一下就自动记录，并从 LuCI 管理后台查看。
+
+> **许可证：PolyForm Noncommercial 1.0.0** —— 允许个人学习、研究、修改和分发，**禁止商业/盈利用途**。详见 [LICENSE](LICENSE)。
+
+---
+
+## 目录结构
+
+| 路径 | 说明 |
+|---|---|
+| `go/` | **最新版（推荐）**。Go 实现，直接对接 BlueZ DBus，单静态二进制，常驻 OpenWrt 路由 |
+| `python-legacy/` | **历史版本**。Python + bleak，PC 端直读 / Docker 部署，保留供学习和参考 |
+| `profiles.example.json` | 成员配置示例（复制成 `profiles.json` 再改） |
+| `_deploy_common.py` | 部署脚本公共层：从环境变量读取路由器 SSH 凭据 |
+
+---
+
+## 两个版本怎么选
+
+| | Go 版（`go/`） | Python 历史版（`python-legacy/`） |
+|---|---|---|
+| 状态 | 活跃维护，功能最新 | 冻结归档，不再新增功能 |
+| 运行方式 | 静态二进制直接跑在路由器宿主 | PC 上跑脚本，或 Docker 容器 |
+| BLE 依赖 | 直接调 BlueZ DBus（godbus/dbus/v5），无 Python 运行时 | bleak |
+| 常驻监听 | 是，开机自启式长期运行 | 需 Docker `--restart unless-stopped` |
+| Web 页面 | 内嵌 HTTP 服务（8099），含成员配置 API | 同端口页面，无配置 API |
+| LuCI 集成 | 支持（`deploy_luci.py`） | 无 |
+| 适用 | 想长期无人值守部署 | 想在 PC 上实验、抓包、研究协议 |
+
+---
+
+## 工作原理
+
+### BLE 协议
+
+- 设备广播名：`AFU-WL-TZ-A1`（另有 `AFU-WL-TZ-A1` 变体），协议为沃莱 **Scale27**。
+- GATT 服务与特征：
+  - 主服务 `0000ffb0-0000-1000-8000-00805f9b34fb`
+  - 写特征 `0000ffb1-0000-1000-8000-00805f9b34fb`（下发时间/用户资料）
+  - 通知特征 `0000ffb2-0000-1000-8000-00805f9b34fb`（体重/阻抗包）
+  - 另有一个 `00001530-1212-efde-1523-785feabcd123` 服务，其通知/写特征是 `00001531-1212-efde-1523-785feabcd123`（实测数据仍走 `ffb2`）
+- 通知包类型（首字节）：
+  - `0xD5` 体重包（含稳定标志、电池、重量编码）
+  - `0xD6` ADC / 阻抗包
+  - `0xD8` 历史记录包
+  - `0xDF` 设置包
+- **蓝牙通知里只有体重和阻抗，没有体脂/BMI/差值字段**。体脂、肌肉、水分、蛋白、骨量由本地 BIA 公式估算；账号与算法来自社区项目 [Mrzhang2002/ant-afu-welland-scale](https://github.com/Mrzhang2002/ant-afu-welland-scale)，并做逐字节对齐验证。
+
+### 秤屏幕的「差值」是怎么来的
+
+说明书上的轮显顺序是：体重 → 差值 → 体脂 → BMI。**差值不是秤从蓝牙回传的，而是秤自己根据「上次体重」算的**——这个参考体重必须由接收端在下发用户资料时写进包里（bytes 10–11，单位 0.01kg）。上游社区代码把这个字段写死为 0，导致秤以为上次是 0kg，屏幕差值一直不正确。本项目已修复：连接前从历史日志取该成员最近体重填入，一次连接内连续测量时每轮更新。
+
+### 生命周期与省电
+
+- 秤平时休眠、不广播；**踩一下唤醒**后才广播，接收端发现并连接。
+- 连接前先 `StopDiscovery`，否则 BlueZ 会因扫描/连接竞争直接 `le-connection-abort-by-local`（这是踩过的坑）。
+- 成功测量后冷却 60 秒；无人测量（只有历史包）拉长到 180 秒，避免反复唤醒空耗电。
+- 一次连接内最多连续测 3 次：测完保持连接 90 秒，检测到下秤再站就接着测；超时断开让秤休眠。
+- 必须是 BLE 断开连接，秤才会真正休眠——「一直保持连接」反而更费电。
+
+---
+
+## Go 版部署（推荐）
+
+### 1. 交叉编译
+
+目标架构按你的路由器改（`arm64` / `arm` / `386` / `amd64`）：
+
+```bash
+cd go
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o afu-scale-arm64 .
+```
+
+### 2. 配置连接信息（环境变量，**不要写死口令**）
+
+```bash
+export AFU_HOST=192.168.1.100
+export AFU_SSH_USER=root
+export AFU_SSH_PASS='你的口令'
+```
+
+### 3. 部署
+
+```bash
+pip install paramiko
+python3 deploy_go.py        # 上传二进制并后台启动
+python3 deploy_luci.py      # 可选：接入 LuCI 菜单
+```
+
+脚本会做：停旧进程/旧容器 → 断开残留 BLE 连接 → 上传二进制 → 初始化 `profiles.json`（仅当不存在）→ 后台启动 → 打印状态和日志。
+
+### 4. 查看
+
+- 页面：`http://<路由器IP>:8099/`
+- API：`/api/data`（数据）、`/api/profiles`（成员配置，GET 读 / POST 写）、`/health`
+- LuCI 菜单：`admin → 服务 → 体脂秤数据`
+- 运行日志：路由器上 `/root/afu-scale/goapp.log`
+- 数据：`/root/afu-scale/data/measurements.jsonl`
+
+### 5. 成员配置
+
+页面底部「⚙ 成员配置」可在线修改姓名/性别/出生日期/身高/MAC、添加或删除成员，保存到 `profiles.json` 立即生效。
+
+字段说明：
+
+```json
+{
+  "members": [
+    {
+      "id": "me",                        // 唯一标识，改名会导致历史记录匹配不上
+      "name": "Me",
+      "sex": "male",                     // male / female
+      "birth": "199109",                 // 支持 199109 / 1991-09 / 1991-09-15
+      "height": 170,                     // cm
+      "address": "AA:BB:CC:DD:EE:FF"     // 秤的 MAC；留空则用第一个成员
+    }
+  ]
+}
+```
+
+> **注意**：`id` 一旦有历史记录就不要随便改。改名请先同步迁移 `measurements.jsonl` 里的 `member_id`，否则参考体重会取不到（本程序有兜底：取不到该成员时用全局最近一次体重，但网页差值会按成员分开算）。
+
+### 6. 多成员的限制
+
+秤只有一台、一个 MAC，常驻监听按 `address` 匹配成员，因此默认只会落到配置的第一个成员。要真正区分家人，需要秤支持切换用户/多 MAC，或自行扩展"测量时手动选成员"的逻辑。
+
+---
+
+## Python 历史版用法
+
+在 PC 上（需可用蓝牙）：
+
+```bash
+cd python-legacy
+pip install bleak
+
+python read.py --list-members        # 列出成员
+python read.py --member me           # 以某成员身份测一次
+python read.py --scan                # 只扫描附近 BLE 设备
+python trend.py                      # 生成离线趋势页 measurements-trend.html
+```
+
+抓包调试：
+
+```bash
+python capture.py 0 --daemon --wait 180   # 常驻抓包 180 秒
+```
+
+原始包写到 `raw_capture.jsonl`，可用 `protocol.py` 逐字节解析。
+
+Docker 常驻部署见 `python-legacy/deploy/`（需 Docker + 宿主蓝牙 DBus）。
+
+---
+
+## 数据格式
+
+`measurements.jsonl` 每行一条 JSON：
+
+```json
+{
+  "time": "2026-12-04T18:20:13",
+  "source": "r28s-ble",
+  "device": "aa:bb:cc:dd:ee:ff",
+  "member_id": "me",
+  "member_name": "Me",
+  "profile_snapshot": {"sex": "male", "birth": "199109", "age": 35, "height": 170},
+  "weight_kg": 74.3,
+  "stable": true,
+  "battery": 100,
+  "impedance": [398, 358],
+  "body_estimation": {"model": "segal_3a_male_lt20", "body_fat_percent": 14.7, "...": "..."},
+  "bmi": 24.5
+}
+```
+
+网页的差值 = 本次体重 − 同一成员上次体重，本地计算。
+
+---
+
+## 常见坑
+
+- **秤连不上 / 蓝牙图标不亮**：确认踩醒秤在广播；确认连接前已停扫描；核对 MAC 和 `address` 配置。
+- **只有体重没有阻抗**：光脚、双脚贴合电极；脚底过干时秤回传 ADC `[0,0]`。可先微微湿润脚底。
+- **PC 与路由器切换**：停掉一端的程序后，还要 `bluetoothctl disconnect <MAC>` 释放宿主 BlueZ 连接，否则另一端扫不到。
+- **时区**：Go 版内部固定东八区，不依赖进程 `TZ`；Docker 历史版镜像已设 `TZ=Asia/Shanghai`。
+- **体成分口径**：Segal BIA 公式估算，与厂商 App 算法不同，数值仅供趋势参考；体重是直接读取的准确值。
+
+---
+
+## 验证
+
+Go 版 `go/verify_test.go` 包含协议一致性测试：用真实抓包验证解析结果与 Python 版逐字节一致、参考体重编码正确、BIA 计算一致。
+
+```bash
+cd go && go test ./...
+```
+
+---
+
+## 版权与免责
+
+Copyright 2026 Scott Zheng (heishanmao).
+
+本项目按 **PolyForm Noncommercial License 1.0.0** 发布：允许个人学习、研究、实验、修改和分发，**禁止商业使用或盈利**。完整条款见 [LICENSE](LICENSE)。
+
+本项目为个人逆向研究产物，与蚂蚁集团、沃莱（Welland）、ICOMON 等厂商无关，未使用其任何专有代码或商标授权。体成分数据为估算，不构成医疗建议。

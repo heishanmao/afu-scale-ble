@@ -1,0 +1,45 @@
+# ===== 隐私数据：测量结果含个人体重/体脂，绝不入库 =====
+measurements.jsonl
+measurements.jsonl.*
+*.jsonl
+!profiles.example.json
+
+# 个人档案（含出生日期、身高、MAC）
+profiles.json
+profile.json
+
+# 生成的趋势页（含真实数据）
+measurements-trend.html
+
+# ===== 二进制与编译产物 =====
+afu-scale-arm64
+afu-scale
+*.exe
+*.dll
+*.so
+*.o
+*.a
+
+# ===== Python 缓存 =====
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# ===== 日志与临时文件 =====
+*.log
+__js_check.js
+__page_check.*
+src.tar
+goapp.stdout
+goapp.log
+raw_capture.jsonl
+raw_packets*.jsonl
+
+# ===== 编辑器 / 系统 =====
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

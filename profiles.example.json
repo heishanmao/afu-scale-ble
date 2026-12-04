@@ -1,0 +1,12 @@
+{
+  "members": [
+    {
+      "id": "me",
+      "name": "Me",
+      "sex": "male",
+      "birth": "199001",
+      "height": 174,
+      "address": ""
+    }
+  ]
+}
