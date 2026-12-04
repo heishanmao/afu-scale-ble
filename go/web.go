@@ -14,6 +14,8 @@ const pageHTML = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 <style>body{font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;margin:20px;color:#222;background:#fafafa}
 h1{font-size:20px}.note{color:#888;font-size:12px}.card{background:#fff;border:1px solid #e5e5e5;border-radius:10px;padding:16px;margin-bottom:14px}
+.badge{display:inline-block;padding:3px 9px;margin-left:6px;border-radius:10px;background:#eef4ff;color:#2563eb;font-size:12px;font-weight:500}
+.badge.low{background:#fdecec;color:#c62828}
 table{border-collapse:collapse;width:100%;font-size:13px}th,td{border-bottom:1px solid #eee;padding:7px;text-align:left}th{background:#f5f5f5}
 .chart{height:260px}
 #result{display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:10;align-items:center;justify-content:center}
@@ -34,9 +36,9 @@ table{border-collapse:collapse;width:100%;font-size:13px}th,td{border-bottom:1px
 .cfg-btn.danger{background:#fff;color:#c62828;border-color:#c62828}
 .cfg-msg{font-size:12px;margin-left:8px}.cfg-msg.ok{color:#0a8f4d}.cfg-msg.err{color:#c62828}
 </style></head><body>
-<h1>体脂秤实时数据</h1><p class="note">R28S 常驻监听 · Go 版 · 踩一下秤即自动记录 · <a href="/api/data">原始数据</a> · <span style="color:#aaa">Go v2 含成员配置</span></p>
-<div class="card"><div class="chart"><canvas id="c"></canvas></div></div>
-<div class="card"><table><thead><tr><th>时间</th><th>成员</th><th>体重(kg)</th><th>差值(kg)</th><th>阻抗(Ω)</th><th>体脂(%)</th><th>BMI</th></tr></thead><tbody id="tb"></tbody></table></div>
+<h1>体脂秤实时数据</h1><p class="note">R28S 常驻监听 · Go 版 · 踩一下秤即自动记录 · <a href="/api/data">原始数据</a> · <span style="color:#aaa">Go v3 含电量显示</span></p>
+<div class="card"><div class="chart"><canvas id="c"></canvas></div><div style="margin-top:8px">秤电量：<span id="battery" class="badge">--</span><span class="note" id="batNote"></span></div></div>
+<div class="card"><table><thead><tr><th>时间</th><th>成员</th><th>体重(kg)</th><th>差值(kg)</th><th>阻抗(Ω)</th><th>体脂(%)</th><th>BMI</th><th>电量</th></tr></thead><tbody id="tb"></tbody></table></div>
 <div class="card">
  <div class="cfg-toggle" onclick="toggleCfg()">⚙ 成员配置（修改信息 / 添加家人）</div>
  <div class="cfg-panel" id="cfgPanel">
@@ -65,7 +67,9 @@ const STEPS=[
     sub:(r)=>r.weight_delta>0?'比上次增加':r.weight_delta<0?'比上次减少':'与上次持平'},
  {k:'body_fat_percent', label:'体脂率', unit:'%', get:(r)=>r.body_estimation&&r.body_estimation.body_fat_percent, sub:(r)=>'本地 BIA 估算'},
  {k:'bmi', label:'BMI', unit:'', get:(r)=>r.bmi, sub:(r)=>r.bmi? (r.bmi<18.5?'偏瘦':r.bmi<24?'正常':r.bmi<28?'偏重':'肥胖'):''},
- {k:'muscle_mass_kg', label:'肌肉量', unit:'kg', get:(r)=>r.body_estimation&&r.body_estimation.muscle_mass_kg, sub:(r)=>'本地 BIA 估算'}
+ {k:'muscle_mass_kg', label:'肌肉量', unit:'kg', get:(r)=>r.body_estimation&&r.body_estimation.muscle_mass_kg, sub:(r)=>'本地 BIA 估算'},
+ {k:'battery', label:'秤电量', unit:'%', get:(r)=>r.battery,
+    sub:(r)=>r.battery>=50?'电量充足':r.battery>=20?'电量偏低':'电量不足，请更换电池'}
 ];
 function showResult(r){
  const box=document.getElementById('result');
@@ -94,7 +98,16 @@ async function load(){
  });
  document.getElementById('tb').innerHTML=rows.map(x=>{const b=x.body_estimation||{};
   const dl=(x.weight_delta===null||x.weight_delta===undefined)?'-':((x.weight_delta>0?'+':'')+x.weight_delta.toFixed(2));
-  return '<tr><td>'+x.time+'</td><td>'+(x.member_name||'')+'</td><td>'+x.weight_kg+'</td><td>'+dl+'</td><td>'+((x.impedance||[]).join('/')||'-')+'</td><td>'+(b.body_fat_percent??'-')+'</td><td>'+(x.bmi??'-')+'</td></tr>';}).join('');
+  const bat=(x.battery===undefined||x.battery===null)?'-':x.battery+'%';
+  return '<tr><td>'+x.time+'</td><td>'+(x.member_name||'')+'</td><td>'+x.weight_kg+'</td><td>'+dl+'</td><td>'+((x.impedance||[]).join('/')||'-')+'</td><td>'+(b.body_fat_percent??'-')+'</td><td>'+(x.bmi??'-')+'</td><td>'+bat+'</td></tr>';}).join('');
+ // 顶部电量徽章：取最新一条有电量的记录
+ const batRow=rows.find(x=>x.battery!==undefined&&x.battery!==null);
+ if(batRow){
+  const el=document.getElementById('battery');
+  el.textContent=batRow.battery+'%';
+  el.className='badge'+(batRow.battery<20?' low':'');
+  document.getElementById('batNote').textContent='（'+batRow.time+' 读数）';
+ }
  const labels=rows.map(x=>x.time.slice(5,16));
  if(chart)chart.destroy();
  chart=new Chart(document.getElementById('c'),{type:'line',data:{labels,datasets:[{label:'体重 kg',data:rows.map(x=>x.weight_kg),borderColor:'#2563eb',tension:.3,pointRadius:4}]},
