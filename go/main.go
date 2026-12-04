@@ -24,7 +24,7 @@ const (
 	refractory  = 60 * time.Second
 	emptyCooldown = 30 * time.Second
 	maxMeasurements = 3
-	secondWait  = 90 * time.Second
+	secondWait  = 5 * time.Minute
 	logEvery    = 40
 )
 
@@ -571,7 +571,8 @@ func main() {
 			// 会因竞争直接 abort（le-connection-abort-by-local），必须与 bleak 一样先停再连。
 			ble.setDiscovery(false)
 			time.Sleep(300 * time.Millisecond)
-			// 会话级看门狗：正常最长约 8 分钟（3 次测量），超时强制返回，避免卡死整个监听循环。
+			// 会话级看门狗：等待窗口拉长到 5 分钟 + 3 次测量，正常最长约 18 分钟，
+			// 留足余量，超时强制返回避免卡死监听循环。
 			sessionDone := make(chan []map[string]interface{}, 1)
 			go func() {
 				sessionDone <- measureSession(ble, devPath, targetMAC, loadMembers())
@@ -579,8 +580,8 @@ func main() {
 			var recs []map[string]interface{}
 			select {
 			case recs = <-sessionDone:
-			case <-time.After(9 * time.Minute):
-				logf("测量会话超时（9分钟），强制恢复监听")
+			case <-time.After(20 * time.Minute):
+				logf("测量会话超时（20分钟），强制恢复监听")
 				ble.DisconnectDevice(devPath)
 			}
 			// 测量结束（已断开）后恢复扫描
