@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,6 +10,14 @@ import (
 
 	"github.com/godbus/dbus/v5"
 )
+
+// callTimeout 通过 context 给 DBus 调用加超时，避免 BlueZ 卡住时永久阻塞。
+// 实测过 Connect 在设备对象消失时会挂死，必须有超时兜底。
+func callTimeout(obj dbus.BusObject, method string, timeout time.Duration, args ...interface{}) *dbus.Call {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return obj.CallWithContext(ctx, method, 0, args...)
+}
 
 // BlueZ DBus 常量
 const (
@@ -129,7 +138,7 @@ func (b *BLE) consumeSignals() {
 
 func (b *BLE) getManagedObjects() (map[dbus.ObjectPath]managedObject, error) {
 	var out map[dbus.ObjectPath]map[string]map[string]dbus.Variant
-	if err := b.objMgr.Call(objMgrIface+".GetManagedObjects", 0).Store(&out); err != nil {
+	if err := callTimeout(b.objMgr, objMgrIface+".GetManagedObjects", 5*time.Second).Store(&out); err != nil {
 		return nil, fmt.Errorf("GetManagedObjects 失败: %w", err)
 	}
 	return out, nil
@@ -141,7 +150,7 @@ func (b *BLE) setDiscovery(on bool) {
 	if on {
 		method = "StartDiscovery"
 	}
-	call := adapterObj.Call(adapterIface+"."+method, 0)
+	call := callTimeout(adapterObj, adapterIface+"."+method, 5*time.Second)
 	if err := call.Err; err != nil {
 		// AlreadyDiscovering / NotDiscovering 视为正常
 		if !strings.Contains(err.Error(), "Already") && !strings.Contains(err.Error(), "NotDiscovering") {
@@ -194,7 +203,7 @@ func (b *BLE) ConnectDevice(path dbus.ObjectPath) error {
 		if attempt > 0 {
 			time.Sleep(1500 * time.Millisecond)
 		}
-		call := dev.Call(deviceIface+".Connect", 0)
+		call := callTimeout(dev, deviceIface+".Connect", 20*time.Second)
 		err := call.Err
 		if err == nil || strings.Contains(err.Error(), "AlreadyConnected") {
 			return nil
@@ -202,7 +211,7 @@ func (b *BLE) ConnectDevice(path dbus.ObjectPath) error {
 		lastErr = err
 		logf("  连接尝试 %d/3 失败: %v", attempt+1, err)
 		// 半连接状态需先断开再重试
-		_ = dev.Call(deviceIface+".Disconnect", 0)
+		_ = callTimeout(dev, deviceIface+".Disconnect", 5*time.Second)
 		time.Sleep(800 * time.Millisecond)
 	}
 	return lastErr
@@ -210,13 +219,13 @@ func (b *BLE) ConnectDevice(path dbus.ObjectPath) error {
 
 func (b *BLE) DisconnectDevice(path dbus.ObjectPath) {
 	dev := b.conn.Object(bluezService, path)
-	_ = dev.Call(deviceIface+".Disconnect", 0)
+	_ = callTimeout(dev, deviceIface+".Disconnect", 5*time.Second)
 }
 
 // RemoveDevice 从 BlueZ 缓存移除设备，模拟 bleak.discover() 的"当轮广播"语义
 func (b *BLE) RemoveDevice(path dbus.ObjectPath) {
 	adapterObj := b.conn.Object(bluezService, b.adapter)
-	_ = adapterObj.Call(adapterIface+".RemoveDevice", 0, path)
+	_ = callTimeout(adapterObj, adapterIface+".RemoveDevice", 5*time.Second, path)
 }
 
 // findCharacteristic 在设备对象树下找指定 UUID 的 characteristic 路径。
@@ -274,7 +283,7 @@ func (b *BLE) StartNotify(path dbus.ObjectPath) error {
 	}
 drained:
 	ch := b.conn.Object(bluezService, path)
-	if err := ch.Call(charIface+".StartNotify", 0).Err; err != nil {
+	if err := callTimeout(ch, charIface+".StartNotify", 10*time.Second).Err; err != nil {
 		return err
 	}
 	return nil
@@ -282,7 +291,7 @@ drained:
 
 func (b *BLE) StopNotify(path dbus.ObjectPath) {
 	ch := b.conn.Object(bluezService, path)
-	_ = ch.Call(charIface+".StopNotify", 0)
+	_ = callTimeout(ch, charIface+".StopNotify", 5*time.Second)
 	b.notifyPath = ""
 }
 
@@ -292,7 +301,7 @@ func (b *BLE) WriteValue(path dbus.ObjectPath, data []byte) error {
 	opts := map[string]dbus.Variant{
 		"type": dbus.MakeVariant("command"),
 	}
-	return ch.Call(charIface+".WriteValue", 0, data, opts).Err
+	return callTimeout(ch, charIface+".WriteValue", 5*time.Second, data, opts).Err
 }
 
 // ReadNotify 读取一条 notify 数据（带超时）

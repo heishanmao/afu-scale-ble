@@ -19,7 +19,7 @@ const (
 	profilesFile = "/root/afu-scale/data/profiles.json"
 	rawFile     = "/root/afu-scale/data/raw_packets.jsonl"
 
-	targetMAC   = "aa:bb:cc:dd:ee:ff" // TODO: 改成你的秤 MAC
+	targetMAC   = "aa:bb:cc:dd:ee:ff"
 	scanEvery   = 1500 * time.Millisecond
 	refractory  = 60 * time.Second
 	emptyCooldown = 180 * time.Second
@@ -484,7 +484,18 @@ func main() {
 			// 会因竞争直接 abort（le-connection-abort-by-local），必须与 bleak 一样先停再连。
 			ble.setDiscovery(false)
 			time.Sleep(300 * time.Millisecond)
-			recs := measureSession(ble, devPath, targetMAC, loadMembers())
+			// 会话级看门狗：正常最长约 8 分钟（3 次测量），超时强制返回，避免卡死整个监听循环。
+			sessionDone := make(chan []map[string]interface{}, 1)
+			go func() {
+				sessionDone <- measureSession(ble, devPath, targetMAC, loadMembers())
+			}()
+			var recs []map[string]interface{}
+			select {
+			case recs = <-sessionDone:
+			case <-time.After(9 * time.Minute):
+				logf("测量会话超时（9分钟），强制恢复监听")
+				ble.DisconnectDevice(devPath)
+			}
 			// 测量结束（已断开）后恢复扫描
 			ble.setDiscovery(true)
 			lastSeen = time.Now()
