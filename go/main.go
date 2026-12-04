@@ -22,7 +22,7 @@ const (
 	targetMAC   = "aa:bb:cc:dd:ee:ff"
 	scanEvery   = 1500 * time.Millisecond
 	refractory  = 60 * time.Second
-	emptyCooldown = 180 * time.Second
+	emptyCooldown = 30 * time.Second
 	maxMeasurements = 3
 	secondWait  = 90 * time.Second
 	logEvery    = 40
@@ -225,7 +225,7 @@ func buildRecord(weights []map[string]interface{}, adcs []map[string]interface{}
 
 // measureSession 一次连接内连续测多次（对齐 Python measure_session）
 func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Member) []map[string]interface{} {
-	member := Member{ID: "me", Name: "Me", Sex: "male", Height: 170, Birth: "199001"}
+	member := Member{ID: "me", Name: "我", Sex: "male", Height: 174, Birth: "1991-09"}
 	found := false
 	for _, m := range members {
 		if strings.EqualFold(m.Address, mac) {
@@ -327,22 +327,40 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 		ble.DisconnectDevice(devPath)
 	}()
 
-	if err := ble.ConnectDevice(devPath); err != nil {
-		logf("连接失败: %v", err)
+	// 连接 + GATT 服务发现打包重试：秤广播窗口短，连接太晚时服务还没枚举
+	// 出来，findCharacteristic 会失败。断开重连一次通常就能拿到完整服务表。
+	var writePath dbus.ObjectPath
+	ready := false
+	for attempt := 1; attempt <= 2; attempt++ {
+		if err := ble.ConnectDevice(devPath); err != nil {
+			logf("连接失败（第%d次）: %v", attempt, err)
+			ble.DisconnectDevice(devPath)
+			time.Sleep(600 * time.Millisecond)
+			continue
+		}
+		wp, errW := ble.findCharacteristic(devPath, writeUUID)
+		if errW != nil {
+			logf("找 write characteristic 失败（第%d次）: %v", attempt, errW)
+			ble.DisconnectDevice(devPath)
+			time.Sleep(600 * time.Millisecond)
+			continue
+		}
+		np, errN := ble.findCharacteristic(devPath, notifyUUID)
+		if errN != nil {
+			logf("找 notify characteristic 失败（第%d次）: %v", attempt, errN)
+			ble.DisconnectDevice(devPath)
+			time.Sleep(600 * time.Millisecond)
+			continue
+		}
+		writePath, notifyPath, ready = wp, np, true
+		break
+	}
+	if !ready {
+		logf("连接/服务发现两轮均失败，本轮放弃")
 		return nil
 	}
 	logf("已连接 %s，等待站秤（成员: %s）...", mac, member.Name)
 
-	writePath, err := ble.findCharacteristic(devPath, writeUUID)
-	if err != nil {
-		logf("找 write characteristic 失败: %v", err)
-		return nil
-	}
-	notifyPath, err = ble.findCharacteristic(devPath, notifyUUID)
-	if err != nil {
-		logf("找 notify characteristic 失败: %v", err)
-		return nil
-	}
 	if err := ble.StartNotify(notifyPath); err != nil {
 		logf("启动 notify 失败: %v", err)
 		return nil
@@ -389,16 +407,11 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 			logf("已更新参考体重=%.2fkg（第 %d 次）", ref, round+1)
 		}
 
-		timeout := 30 * time.Second
-		if round > 0 {
-			timeout = secondWait
-		}
+		// 首轮也用较长窗口：连上后下发资料需要时间，用户看到蓝牙图标再踩秤
+		// 往往已经过了十几秒，30s 太短容易误判无人。90s 更宽容。
+		timeout := secondWait
 		if !waitUntil(&liveWeightSeen, timeout, 50*time.Millisecond, drainNotify) {
-			if round == 0 {
-				logf("30s 内只有历史包，判定无人测量，断开让秤休眠")
-			} else {
-				logf("%vs 内没有再次站秤，断开让秤休眠", int(secondWait.Seconds()))
-			}
+			logf("%vs 内没有站秤，断开让秤休眠", int(timeout.Seconds()))
 			break
 		}
 		if !waitUntil(&stableSeen, 40*time.Second, 50*time.Millisecond, drainNotify) {
@@ -444,7 +457,7 @@ func main() {
 	// 默认 profiles
 	if _, err := os.Stat(profilesFile); os.IsNotExist(err) {
 		def := map[string]interface{}{"members": []map[string]interface{}{
-			{"id": "me", "name": "Me", "sex": "male", "birth": "199001", "height": 170, "address": "AA:BB:CC:DD:EE:FF"},
+			{"id": "me", "name": "我", "sex": "male", "birth": "1991-09", "height": 174, "address": "AA:BB:CC:DD:EE:FF"},
 		}}
 		b, _ := json.MarshalIndent(def, "", "  ")
 		_ = os.WriteFile(profilesFile, b, 0644)

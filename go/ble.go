@@ -124,7 +124,13 @@ func (b *BLE) consumeSignals() {
 			if !ok {
 				continue
 			}
-			if _, isDev := ifaces[deviceIface]; isDev {
+			if dev, isDev := ifaces[deviceIface]; isDev {
+				// 只记录目标秤，不要对家里所有 BLE 设备刷屏
+				addr := strings.ToLower(variantString(dev["Address"]))
+				name := strings.ToLower(variantString(dev["Name"]))
+				if addr != b.targetMAC && !strings.Contains(name, b.nameHint) {
+					continue
+				}
 				b.mu.Lock()
 				b.lastAdv[path] = time.Now()
 				b.mu.Unlock()
@@ -222,27 +228,23 @@ func (b *BLE) findDevice(objects map[dbus.ObjectPath]managedObject) (dbus.Object
 			return path, true, false
 		}
 
-		// 主动读一次 RSSI。BlueZ 收到广播会刷新 RSSI；若相比上次有变化，
-		// 说明设备刚刚发过广播。这样即使漏掉所有 DBus 信号也能发现秤。
+		// 用 RSSI 属性是否存在判断「真的在广播」：
+		//   广播中          -> RSSI 有值（-94 等），err=nil
+		//   睡眠残留缓存对象 -> 没有 RSSI 属性（No such property 'RSSI'）
+		// 之前「对象存在就连接」会误连睡眠残留的僵尸对象，导致
+		// Device1.Connect doesn't exist。只有读到 RSSI 才算真广播。
 		devObj := b.conn.Object(bluezService, path)
 		var rssi int16
-		if err := callTimeout(devObj, propsIface+".Get", 2*time.Second,
-			deviceIface, "RSSI").Store(&rssi); err == nil {
-			b.mu.Lock()
-			prev, seen := b.lastRSSI[path]
-			if !seen || rssi != prev {
-				b.lastRSSI[path] = rssi
-				b.lastAdv[path] = time.Now()
-			}
-			last := b.lastAdv[path]
-			b.mu.Unlock()
-			return path, false, time.Since(last) < 12*time.Second
+		rssiErr := callTimeout(devObj, propsIface+".Get", 2*time.Second,
+			deviceIface, "RSSI").Store(&rssi)
+		if rssiErr != nil {
+			return path, false, false // 僵尸对象，不是真广播
 		}
-
 		b.mu.Lock()
-		last := b.lastAdv[path]
+		b.lastRSSI[path] = rssi
+		b.lastAdv[path] = time.Now()
 		b.mu.Unlock()
-		return path, false, time.Since(last) < 12*time.Second
+		return path, false, true
 	}
 	return "", false, false
 }
