@@ -16,7 +16,7 @@ h1{font-size:18px;margin:0 0 6px}.note{color:#888;font-size:12px}.card{backgroun
 .badge{display:inline-block;padding:3px 9px;margin-left:6px;border-radius:10px;background:#eef4ff;color:#2563eb;font-size:12px;font-weight:500}
 .badge.low{background:#fdecec;color:#c62828}
 table{border-collapse:collapse;width:100%;font-size:12px}th,td{border-bottom:1px solid #eee;padding:4px 6px;text-align:left}th{background:#f5f5f5}
-.chart{height:190px}.charts-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.chart{height:190px}
 .agg{display:inline-block;margin-left:5px;padding:1px 5px;border-radius:8px;background:#f1f1f1;color:#999;font-size:10px}
 #result{display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:10;align-items:center;justify-content:center}
 #result .box{background:#fff;border-radius:16px;padding:36px 48px;text-align:center;min-width:300px}
@@ -46,11 +46,8 @@ table{border-collapse:collapse;width:100%;font-size:12px}th,td{border-bottom:1px
 .i-sub{font-size:10px;color:#999;line-height:1.35}
 .i-note{font-size:11px;color:#aaa;margin-top:8px;line-height:1.45}
 </style></head><body>
-<h1>体脂秤实时数据</h1><p class="note">R28S 常驻监听 · 踩一下即记录 · <a href="/api/data">原始数据</a> · 明细保留 3 天，更早按天汇总 · 图上一天一个点（实线晨起值 · 虚线日均）· <span style="color:#aaa">Go v5.2</span></p>
-<div class="charts-row">
-<div class="card"><div class="i-head">体重趋势</div><div class="chart"><canvas id="c"></canvas></div><div style="margin-top:6px">秤电量：<span id="battery" class="badge">--</span><span class="note" id="batNote"></span></div></div>
-<div class="card"><div class="i-head">体脂与肌肉趋势 <span class="note">仅统计有阻抗数据的记录</span></div><div class="chart"><canvas id="c2"></canvas></div></div>
-</div>
+<h1>体脂秤实时数据</h1><p class="note">R28S 常驻监听 · 踩一下即记录 · <a href="/api/data">原始数据</a> · 明细保留 3 天，更早按天汇总 · 一图双轴 · 实线晨起值 / 虚线日均 · <span style="color:#aaa">Go v5.3</span></p>
+<div class="card"><div class="i-head">体重与体成分趋势 <span class="note">左轴 kg · 右轴 % · 实线晨起值 / 虚线日均</span></div><div class="chart" style="height:230px"><canvas id="c"></canvas></div><div style="margin-top:6px">秤电量：<span id="battery" class="badge">--</span><span class="note" id="batNote"></span></div></div>
 <div class="card">
  <div class="i-head">数据洞察 <span class="note">基于最新一次完整测量</span></div>
  <div class="i-params">
@@ -87,7 +84,7 @@ table{border-collapse:collapse;width:100%;font-size:12px}th,td{border-bottom:1px
  <div class="dots" id="rdots"></div>
 </div></div>
 <script>
-let chart=null, chart2=null, lastTime=null, timer=null, lastChartSig=null;
+let chart=null, lastTime=null, timer=null, lastChartSig=null;
 const STEPS=[
  {k:'weight_kg', label:'体重', unit:'kg', get:(r)=>r.weight_kg, sub:(r)=>r.stable?'读数已稳定':'测量中'},
  {k:'weight_delta', label:'体重差值', unit:'kg', get:(r)=>r.weight_delta,
@@ -257,30 +254,30 @@ async function load(){
   el.className='badge'+(batRow.battery<20?' low':'');
   document.getElementById('batNote').textContent='（'+batRow.time+' 读数）';
  }
- // 图表按天聚合：一天一个点，代表当天最早一次有效测量
+ // 图表按天聚合：一天一个点，双轴合并体重与体成分
  const daily=dailyRows(d.rows);
  const sig=JSON.stringify(daily.map(x=>[x.time,x.weight_kg,x.avg,x.body_estimation&&x.body_estimation.body_fat_percent,x.body_estimation&&x.body_estimation.muscle_percent,x.bfAvg,x.musAvg]));
  if(sig!==lastChartSig){
   lastChartSig=sig;
   const labels=daily.map(x=>x.time.slice(5,10));
+  // 数组必须与 labels 等长，缺阻抗的天用 null 留空位，避免错点
+  const bf=daily.map(x=>x.body_estimation?x.body_estimation.body_fat_percent:null);
+  const bfa=daily.map(x=>x.bfAvg);
+  const mu=daily.map(x=>x.body_estimation?x.body_estimation.muscle_percent:null);
+  const mua=daily.map(x=>x.musAvg);
   if(chart)chart.destroy();
   chart=new Chart(document.getElementById('c'),{type:'line',data:{labels,datasets:[
-   {label:'晨起体重 kg',data:daily.map(x=>x.weight_kg),borderColor:'#2563eb',tension:.3,pointRadius:4},
-   {label:'日均体重 kg',data:daily.map(x=>x.avg),borderColor:'#9aa8bd',borderDash:[5,4],tension:.3,pointRadius:2}
+   {label:'晨起体重 kg',data:daily.map(x=>x.weight_kg),borderColor:'#2563eb',yAxisID:'y',tension:.3,pointRadius:4},
+   {label:'日均体重 kg',data:daily.map(x=>x.avg),borderColor:'#9aa8bd',borderDash:[5,4],yAxisID:'y',tension:.3,pointRadius:2},
+   {label:'体脂率 %',data:bf,borderColor:'#e07b39',yAxisID:'y1',tension:.3,pointRadius:3},
+   {label:'体脂日均 %',data:bfa,borderColor:'#e07b39',borderDash:[5,4],yAxisID:'y1',tension:.3,pointRadius:2},
+   {label:'肌肉率 %',data:mu,borderColor:'#2e9e6b',yAxisID:'y1',tension:.3,pointRadius:3},
+   {label:'肌肉日均 %',data:mua,borderColor:'#2e9e6b',borderDash:[5,4],yAxisID:'y1',tension:.3,pointRadius:2}
   ]},
-   options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom'}}}});
-  // 体脂/肌肉趋势：同样按天，只取有阻抗数据的代表记录
-  const br=daily.filter(x=>x.body_estimation&&x.body_estimation.body_fat_percent!=null);
-  if(chart2)chart2.destroy();
-  chart2=new Chart(document.getElementById('c2'),{type:'line',data:{
-   labels:br.map(x=>x.time.slice(5,10)),
-   datasets:[
-    {label:'体脂率 %',data:br.map(x=>x.body_estimation.body_fat_percent),borderColor:'#e07b39',backgroundColor:'#e07b39',tension:.3,pointRadius:3},
-    {label:'体脂日均 %',data:br.map(x=>x.bfAvg),borderColor:'#e07b39',borderDash:[5,4],tension:.3,pointRadius:2},
-    {label:'肌肉率 %',data:br.map(x=>x.body_estimation.muscle_percent),borderColor:'#2e9e6b',backgroundColor:'#2e9e6b',tension:.3,pointRadius:3},
-    {label:'肌肉日均 %',data:br.map(x=>x.musAvg),borderColor:'#2e9e6b',borderDash:[5,4],tension:.3,pointRadius:2}
-   ]},
-   options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom'}},scales:{y:{ticks:{callback:(v)=>v+'%'}}}}});
+   options:{responsive:true,maintainAspectRatio:false,
+    plugins:{legend:{position:'bottom',labels:{boxWidth:12,font:{size:10}}}},
+    scales:{y:{position:'left',title:{display:true,text:'kg'}},
+            y1:{position:'right',min:0,max:100,title:{display:true,text:'%'},grid:{drawOnChartArea:false}}}}});
  }
 
  if(rows.length){const t=rows[0].time; if(lastTime!==null && t!==lastTime) showResult(rows[0]); lastTime=t;}
