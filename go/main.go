@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,9 +12,10 @@ import (
 	"github.com/godbus/dbus/v5"
 )
 
+// dataDir 用变量以便在测试中替换为临时目录
+var dataDir = "/root/afu-scale/data"
+
 const (
-	dataDir      = "/root/afu-scale/data"
-	logFile      = "/root/afu-scale/data/measurements.jsonl"
 	profilesFile = "/root/afu-scale/data/profiles.json"
 	rawFile      = "/root/afu-scale/data/raw_packets.jsonl"
 
@@ -99,24 +99,10 @@ const maxWeightDrift = 3.0
 // trustedWeightFor 取该成员最近若干条体重的中位数作为可信基准。
 // 用中位数而非最后一条，避免某次漏网的异常值污染后续判断。
 func trustedWeightFor(memberID string) float64 {
-	f, err := os.Open(logFile)
-	if err != nil {
-		return 0
-	}
-	defer f.Close()
+	rows := readAllRecords()
 	var vals []float64
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		var rec map[string]interface{}
-		if err := json.Unmarshal([]byte(line), &rec); err != nil {
-			continue
-		}
-		if rec["member_id"] != memberID {
+	for _, rec := range rows {
+		if recordMember(rec) != memberID {
 			continue
 		}
 		if w, ok := toFloat(rec["weight_kg"]); ok && w > 2 {
@@ -155,61 +141,24 @@ func plausibleWeight(memberID string, w float64) (bool, float64) {
 }
 
 func lastWeightAndTime(memberID string) (float64, string) {
-	f, err := os.Open(logFile)
-	if err != nil {
-		return 0, ""
-	}
-	defer f.Close()
-	var lines []string
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
-	for sc.Scan() {
-		lines = append(lines, sc.Text())
-	}
+	rows := readAllRecords()
 	// 第一轮：优先找该成员自己的最近体重
-	for i := len(lines) - 1; i >= 0; i-- {
-		if strings.TrimSpace(lines[i]) == "" {
-			continue
-		}
-		var rec map[string]interface{}
-		if err := json.Unmarshal([]byte(lines[i]), &rec); err != nil {
-			continue
-		}
-		if rec["member_id"] == memberID {
+	for i := len(rows) - 1; i >= 0; i-- {
+		rec := rows[i]
+		if recordMember(rec) == memberID {
 			if wv, ok := toFloat(rec["weight_kg"]); ok && wv > 2 {
-				t, _ := rec["time"].(string)
-				return wv, t
+				return wv, recordTime(rec)
 			}
 		}
 	}
 	// 兜底：该成员没有历史（新建成员 / 刚改过 id）时，退化用全局最近一次体重。
 	// 秤只有一台，避免参考体重=0 导致屏幕差值不显示。
-	for i := len(lines) - 1; i >= 0; i-- {
-		if strings.TrimSpace(lines[i]) == "" {
-			continue
-		}
-		var rec map[string]interface{}
-		if err := json.Unmarshal([]byte(lines[i]), &rec); err != nil {
-			continue
-		}
-		if wv, ok := toFloat(rec["weight_kg"]); ok && wv > 2 {
-			t, _ := rec["time"].(string)
-			return wv, t
+	for i := len(rows) - 1; i >= 0; i-- {
+		if wv, ok := toFloat(rows[i]["weight_kg"]); ok && wv > 2 {
+			return wv, recordTime(rows[i])
 		}
 	}
 	return 0, ""
-}
-
-func saveRecord(rec map[string]interface{}) {
-	f, err := os.OpenFile(logFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
-	if err != nil {
-		logf("写入记录失败: %v", err)
-		return
-	}
-	defer f.Close()
-	b, _ := json.Marshal(rec)
-	_, _ = f.Write(append(b, '\n'))
-	logf("已写入记录: %vkg / %v", rec["weight_kg"], rec["member_name"])
 }
 
 func appendRaw(hexStr string, length int) {
@@ -553,6 +502,8 @@ func main() {
 	if err := os.MkdirAll(dataDir, 0755); err != nil {
 		logf("创建 data 目录失败: %v", err)
 	}
+	// 迁移旧单文件、按天拆分并清理超过保留窗口的明细
+	prepareStorage()
 	// 默认 profiles
 	if _, err := os.Stat(profilesFile); os.IsNotExist(err) {
 		def := map[string]interface{}{"members": []map[string]interface{}{

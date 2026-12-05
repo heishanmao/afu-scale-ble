@@ -99,7 +99,9 @@ python3 deploy_luci.py      # 可选：接入 LuCI 菜单
 - API：`/api/data`（数据）、`/api/profiles`（成员配置，GET 读 / POST 写）、`/health`
 - LuCI 菜单：`admin → 服务 → 体脂秤数据`
 - 运行日志：路由器上 `/root/afu-scale/goapp.log`
-- 数据：`/root/afu-scale/data/measurements.jsonl`
+- 数据：`/root/afu-scale/data/measurements-YYYY-MM-DD.jsonl`（每天一个明细文件）
+  - 最近 3 天保留完整明细；更早的数据按「日期 + 成员」压缩成 `summary.jsonl` 里的一条，长期保留
+  - 旧版单文件 `measurements.jsonl` 首次启动会自动拆分，并保留 `.migrated-*` 备份
 
 ### 5. 成员配置
 
@@ -122,7 +124,7 @@ python3 deploy_luci.py      # 可选：接入 LuCI 菜单
 }
 ```
 
-> **注意**：`id` 一旦有历史记录就不要随便改。改名请先同步迁移 `measurements.jsonl` 里的 `member_id`，否则参考体重会取不到（本程序有兜底：取不到该成员时用全局最近一次体重，但网页差值会按成员分开算）。
+> **注意**：`id` 一旦有历史记录就不要随便改。改名请先同步迁移每日明细和 `summary.jsonl` 里的 `member_id`，否则参考体重会取不到（本程序有兜底：取不到该成员时用全局最近一次体重，但网页差值会按成员分开算）。
 
 ### 6. 多成员的限制
 
@@ -158,7 +160,7 @@ Docker 常驻部署见 `python-legacy/deploy/`（需 Docker + 宿主蓝牙 DBus�
 
 ## 数据格式
 
-`measurements.jsonl` 每行一条 JSON：
+`measurements-YYYY-MM-DD.jsonl` 每行一条 JSON；`summary.jsonl` 每行是一条按天+成员压缩后的汇总（带 `aggregated: true`、`samples`、`weight_min/max`）：
 
 ```json
 {

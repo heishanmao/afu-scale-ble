@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -12,12 +11,13 @@ import (
 const pageHTML = `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <title>体脂秤实时数据 · R28S · Go版</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-<style>body{font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;margin:20px;color:#222;background:#fafafa}
-h1{font-size:20px}.note{color:#888;font-size:12px}.card{background:#fff;border:1px solid #e5e5e5;border-radius:10px;padding:16px;margin-bottom:14px}
+<style>body{font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;margin:12px auto;max-width:1200px;color:#222;background:#fafafa}
+h1{font-size:18px;margin:0 0 6px}.note{color:#888;font-size:12px}.card{background:#fff;border:1px solid #e5e5e5;border-radius:8px;padding:12px;margin-bottom:10px}
 .badge{display:inline-block;padding:3px 9px;margin-left:6px;border-radius:10px;background:#eef4ff;color:#2563eb;font-size:12px;font-weight:500}
 .badge.low{background:#fdecec;color:#c62828}
-table{border-collapse:collapse;width:100%;font-size:13px}th,td{border-bottom:1px solid #eee;padding:7px;text-align:left}th{background:#f5f5f5}
-.chart{height:260px}
+table{border-collapse:collapse;width:100%;font-size:12px}th,td{border-bottom:1px solid #eee;padding:4px 6px;text-align:left}th{background:#f5f5f5}
+.chart{height:190px}.charts-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.agg{display:inline-block;margin-left:5px;padding:1px 5px;border-radius:8px;background:#f1f1f1;color:#999;font-size:10px}
 #result{display:none;position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:10;align-items:center;justify-content:center}
 #result .box{background:#fff;border-radius:16px;padding:36px 48px;text-align:center;min-width:300px}
 #result .label{font-size:15px;color:#777}
@@ -35,20 +35,22 @@ table{border-collapse:collapse;width:100%;font-size:13px}th,td{border-bottom:1px
 .cfg-btn.ghost{background:#fff;color:#2563eb}
 .cfg-btn.danger{background:#fff;color:#c62828;border-color:#c62828}
 .cfg-msg{font-size:12px;margin-left:8px}.cfg-msg.ok{color:#0a8f4d}.cfg-msg.err{color:#c62828}
-.i-head{font-size:15px;font-weight:500;margin:0 0 4px}
-.i-params{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin:10px 0 14px;font-size:12px;color:#888}
+.i-head{font-size:14px;font-weight:500;margin:0 0 3px}
+.i-params{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0 10px;font-size:12px;color:#888}
 .i-params select,.i-params input{padding:3px 6px;border:1px solid #ddd;border-radius:4px;font-size:12px;color:#222;background:#fff}
-.i-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
-.i-cell{background:#f7f9fc;border-radius:8px;padding:11px 13px}
-.i-label{font-size:12px;color:#888}
-.i-val{font-size:21px;font-weight:500;margin:3px 0}
-.i-unit{font-size:12px;color:#999;margin-left:3px}
-.i-sub{font-size:11px;color:#999;line-height:1.4}
-.i-note{font-size:11px;color:#aaa;margin-top:12px;line-height:1.5}
+.i-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:8px}
+.i-cell{background:#f7f9fc;border-radius:6px;padding:8px 10px}
+.i-label{font-size:11px;color:#888}
+.i-val{font-size:18px;font-weight:500;margin:2px 0}
+.i-unit{font-size:11px;color:#999;margin-left:3px}
+.i-sub{font-size:10px;color:#999;line-height:1.35}
+.i-note{font-size:11px;color:#aaa;margin-top:8px;line-height:1.45}
 </style></head><body>
-<h1>体脂秤实时数据</h1><p class="note">R28S 常驻监听 · Go 版 · 踩一下秤即自动记录 · <a href="/api/data">原始数据</a> · <span style="color:#aaa">Go v4 含数据洞察</span></p>
-<div class="card"><div class="chart"><canvas id="c"></canvas></div><div style="margin-top:8px">秤电量：<span id="battery" class="badge">--</span><span class="note" id="batNote"></span></div></div>
-<div class="card"><div class="i-head">体脂与肌肉趋势 <span class="note">仅统计有阻抗数据的记录</span></div><div class="chart" style="margin-top:8px"><canvas id="c2"></canvas></div></div>
+<h1>体脂秤实时数据</h1><p class="note">R28S 常驻监听 · 踩一下即记录 · <a href="/api/data">原始数据</a> · 明细保留 3 天，更早按天汇总 · <span style="color:#aaa">Go v5</span></p>
+<div class="charts-row">
+<div class="card"><div class="i-head">体重趋势</div><div class="chart"><canvas id="c"></canvas></div><div style="margin-top:6px">秤电量：<span id="battery" class="badge">--</span><span class="note" id="batNote"></span></div></div>
+<div class="card"><div class="i-head">体脂与肌肉趋势 <span class="note">仅统计有阻抗数据的记录</span></div><div class="chart"><canvas id="c2"></canvas></div></div>
+</div>
 <div class="card">
  <div class="i-head">数据洞察 <span class="note">基于最新一次完整测量</span></div>
  <div class="i-params">
@@ -212,7 +214,8 @@ async function load(){
  document.getElementById('tb').innerHTML=rows.map(x=>{const b=x.body_estimation||{};
   const dl=(x.weight_delta===null||x.weight_delta===undefined)?'-':((x.weight_delta>0?'+':'')+x.weight_delta.toFixed(2));
   const bat=(x.battery===undefined||x.battery===null)?'-':x.battery+'%';
-  return '<tr><td>'+x.time+'</td><td>'+(x.member_name||'')+'</td><td>'+x.weight_kg+'</td><td>'+dl+'</td><td>'+((x.impedance||[]).join('/')||'-')+'</td><td>'+(b.body_fat_percent??'-')+'</td><td>'+(x.bmi??'-')+'</td><td>'+bat+'</td></tr>';}).join('');
+  const agg=x.aggregated?'<span class="agg">日汇总</span>':'';
+  return '<tr><td>'+x.time+agg+'</td><td>'+(x.member_name||'')+'</td><td>'+x.weight_kg+'</td><td>'+dl+'</td><td>'+((x.impedance||[]).join('/')||'-')+'</td><td>'+(b.body_fat_percent??'-')+'</td><td>'+(x.bmi??'-')+'</td><td>'+bat+'</td></tr>';}).join('');
  // 顶部电量徽章：取最新一条有电量的记录
  const batRow=rows.find(x=>x.battery!==undefined&&x.battery!==null);
  if(batRow){
@@ -225,7 +228,7 @@ async function load(){
  const sig=JSON.stringify(d.rows.map(x=>[x.time,x.weight_kg,x.body_estimation&&x.body_estimation.body_fat_percent,x.body_estimation&&x.body_estimation.muscle_percent]));
  if(sig!==lastChartSig){
   lastChartSig=sig;
-  const labels=rows.map(x=>x.time.slice(5,16));
+  const labels=rows.map(x=>x.aggregated?x.time.slice(5,10):x.time.slice(5,16));
   if(chart)chart.destroy();
   chart=new Chart(document.getElementById('c'),{type:'line',data:{labels,datasets:[{label:'体重 kg',data:rows.map(x=>x.weight_kg),borderColor:'#2563eb',tension:.3,pointRadius:4}]},
    options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom'}}}});
@@ -297,25 +300,7 @@ load(); setInterval(load,3000);
 </script></body></html>`
 
 func readRows() []map[string]interface{} {
-	rows := []map[string]interface{}{}
-	f, err := os.Open(logFile)
-	if err != nil {
-		return rows
-	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 1024*1024), 1024*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		var rec map[string]interface{}
-		if err := json.Unmarshal([]byte(line), &rec); err == nil {
-			rows = append(rows, rec)
-		}
-	}
-	return rows
+	return readAllRecords()
 }
 
 func startHTTP() {
