@@ -22,15 +22,15 @@ func callTimeout(obj dbus.BusObject, method string, timeout time.Duration, args 
 
 // BlueZ DBus 常量
 const (
-	bluezService   = "org.bluez"
-	rootPath       = dbus.ObjectPath("/")
-	adapterIface   = "org.bluez.Adapter1"
-	deviceIface    = "org.bluez.Device1"
-	serviceIface   = "org.bluez.GattService1"
-	charIface      = "org.bluez.GattCharacteristic1"
-	propsIface     = "org.freedesktop.DBus.Properties"
-	objMgrIface    = "org.freedesktop.DBus.ObjectManager"
-	propsChangedMember = "PropertiesChanged"
+	bluezService          = "org.bluez"
+	rootPath              = dbus.ObjectPath("/")
+	adapterIface          = "org.bluez.Adapter1"
+	deviceIface           = "org.bluez.Device1"
+	serviceIface          = "org.bluez.GattService1"
+	charIface             = "org.bluez.GattCharacteristic1"
+	propsIface            = "org.freedesktop.DBus.Properties"
+	objMgrIface           = "org.freedesktop.DBus.ObjectManager"
+	propsChangedMember    = "PropertiesChanged"
 	interfacesAddedMember = "InterfacesAdded"
 
 	writeUUID  = "0000ffb1-0000-1000-8000-00805f9b34fb"
@@ -41,18 +41,18 @@ type managedObject = map[string]map[string]dbus.Variant
 
 // BLE 封装 BlueZ DBus 操作
 type BLE struct {
-	conn       *dbus.Conn
-	objMgr     dbus.BusObject
-	adapter    dbus.ObjectPath
-	targetMAC  string
-	nameHint   string
+	conn      *dbus.Conn
+	objMgr    dbus.BusObject
+	adapter   dbus.ObjectPath
+	targetMAC string
+	nameHint  string
 
 	mu         sync.Mutex
 	lastAdv    map[dbus.ObjectPath]time.Time // 设备最后一次广播（RSSI 变化）时间
 	lastRSSI   map[dbus.ObjectPath]int16     // 上次读到的 RSSI，用于主循环主动探测广播
 	sigCh      chan *dbus.Signal
-	notifyCh   chan []byte                    // 当前订阅的 notify 数据
-	notifyPath dbus.ObjectPath                // 当前订阅的 characteristic 路径
+	notifyCh   chan []byte     // 当前订阅的 notify 数据
+	notifyPath dbus.ObjectPath // 当前订阅的 characteristic 路径
 }
 
 func NewBLE(targetMAC string) (*BLE, error) {
@@ -228,6 +228,31 @@ func RestartBluetooth() {
 	_ = exec.Command("/etc/init.d/bluetoothd", "stop").Run()
 	time.Sleep(1 * time.Second)
 	_ = exec.Command("/etc/init.d/bluetoothd", "start").Run()
+}
+
+// KillResidualLELink 从 HCI 层断开目标秤残留的 LE 链路。
+// 进程被强杀后 BlueZ 设备对象可能已被删除，但控制器仍持有 ACL 链接，
+// 秤以为还连着就不再广播；此时 bluetoothctl 找不到设备，只能按 handle 断链。
+func KillResidualLELink(mac string) {
+	out, err := exec.Command("hcitool", "con").Output()
+	if err != nil {
+		return
+	}
+	target := strings.ToUpper(mac)
+	for _, line := range strings.Split(string(out), "\n") {
+		if !strings.Contains(strings.ToUpper(line), target) {
+			continue
+		}
+		fields := strings.Fields(line)
+		for i, f := range fields {
+			if f == "handle" && i+1 < len(fields) {
+				handle := fields[i+1]
+				logf("  HCI 层发现残留 LE 链路（handle %s），强制断开", handle)
+				_ = exec.Command("hcitool", "ledc", handle).Run()
+				break
+			}
+		}
+	}
 }
 
 func variantString(v dbus.Variant) string {

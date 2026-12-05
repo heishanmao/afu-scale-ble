@@ -287,7 +287,7 @@ func buildRecord(weights []map[string]interface{}, adcs []map[string]interface{}
 }
 
 // measureSession 一次连接内连续测多次（对齐 Python measure_session）
-func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Member) []map[string]interface{} {
+func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Member, onRecord func(map[string]interface{})) []map[string]interface{} {
 	member := Member{ID: "me", Name: "Me", Sex: "male", Height: 170, Birth: "1990-01"}
 	found := false
 	for _, m := range members {
@@ -507,10 +507,16 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 						round+1, w, base, maxWeightDrift)
 				} else {
 					records = append(records, rec)
+					if onRecord != nil {
+						onRecord(rec) // 立即落盘，页面不用等 5 分钟会话结束
+					}
 					logf("第 %d 次记录: %vkg", round+1, rec["weight_kg"])
 				}
 			} else {
 				records = append(records, rec)
+				if onRecord != nil {
+					onRecord(rec)
+				}
 				logf("第 %d 次记录: %vkg", round+1, rec["weight_kg"])
 			}
 		}
@@ -540,6 +546,7 @@ func clearStaleScale(ble *BLE, path dbus.ObjectPath) {
 	ble.DisconnectDevice(path)
 	time.Sleep(300 * time.Millisecond)
 	ble.RemoveDevice(path)
+	KillResidualLELink(targetMAC)
 }
 
 func main() {
@@ -565,6 +572,8 @@ func main() {
 	}
 	defer ble.Close()
 
+	// 启动时先按 HCI handle 清理残留链路（此时 BlueZ 设备对象可能已不存在）
+	KillResidualLELink(targetMAC)
 	// 启动时清理上次进程被强杀留下的残留连接
 	if objs, err := ble.getManagedObjects(); err == nil {
 		if p, connected, _ := ble.findDevice(objs); p != "" && connected {
@@ -615,10 +624,14 @@ func main() {
 		devPath, connected, advertising := ble.findDevice(objects)
 		// 空闲时若秤 Connected=yes，只能是被强杀/重启留下的残留连接：
 		// 秤不会广播，必须强制清掉，否则永远发现不了。
-		if devPath != "" && connected && !inSession && time.Since(lastStaleClean) > 10*time.Second {
+		if !inSession && time.Since(lastStaleClean) > 10*time.Second {
 			lastStaleClean = time.Now()
-			clearStaleScale(ble, devPath)
-			devPath = ""
+			// 设备对象已不存在时也要扫 HCI 层：残留 ACL 会让秤永不广播
+			KillResidualLELink(targetMAC)
+			if devPath != "" && connected {
+				clearStaleScale(ble, devPath)
+				devPath = ""
+			}
 		}
 		if devPath != "" && !connected && advertising && time.Since(lastSeen) > currentCooldown {
 			logf("发现秤 %s（广播中），开始测量", devPath)
@@ -631,7 +644,9 @@ func main() {
 			// 留足余量，超时强制返回避免卡死监听循环。
 			sessionDone := make(chan []map[string]interface{}, 1)
 			go func() {
-				sessionDone <- measureSession(ble, devPath, targetMAC, loadMembers())
+				sessionDone <- measureSession(ble, devPath, targetMAC, loadMembers(), func(rec map[string]interface{}) {
+					saveRecord(rec)
+				})
 			}()
 			var recs []map[string]interface{}
 			select {
@@ -646,15 +661,7 @@ func main() {
 			ble.setDiscovery(true)
 			lastSeen = time.Now()
 			if len(recs) > 0 {
-				// 排序后逐条写入
-				sort.SliceStable(recs, func(i, j int) bool {
-					ti, _ := recs[i]["time"].(string)
-					tj, _ := recs[j]["time"].(string)
-					return ti < tj
-				})
-				for _, rec := range recs {
-					saveRecord(rec)
-				}
+				// 记录已在 measureSession 中逐条实时写入，这里只统计
 				currentCooldown = refractory
 				logf("本轮共记录 %d 次测量", len(recs))
 			} else {
