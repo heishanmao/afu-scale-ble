@@ -52,6 +52,17 @@ func recordKey(rec map[string]interface{}) string {
 	return recordTime(rec) + "|" + recordMember(rec) + "|" + fmt.Sprint(rec["weight_kg"])
 }
 
+func avgFloats(vals []float64) float64 {
+	if len(vals) == 0 {
+		return 0
+	}
+	total := 0.0
+	for _, v := range vals {
+		total += v
+	}
+	return total / float64(len(vals))
+}
+
 func readJSONL(path string) []map[string]interface{} {
 	rows := []map[string]interface{}{}
 	f, err := os.Open(path)
@@ -116,7 +127,7 @@ func buildDailySummary(date, memberID, memberName string, recs []map[string]inte
 	// 代表值取当天最早一次有效测量（更接近晨起空腹，跨天可比）；
 	// 体成分取当天第一条有阻抗的记录，保证体重和体脂来自同一测量条件。
 	var repRec, bodyRec, latestRec map[string]interface{}
-	weights := []float64{}
+	weights, bfVals, muscleVals := []float64{}, []float64{}, []float64{}
 	for _, r := range recs {
 		if w, ok := toFloat(r["weight_kg"]); ok && w > 2 {
 			if repRec == nil {
@@ -124,8 +135,16 @@ func buildDailySummary(date, memberID, memberName string, recs []map[string]inte
 			}
 			weights = append(weights, w)
 		}
-		if _, ok := r["body_estimation"]; ok && bodyRec == nil {
-			bodyRec = r
+		if be, ok := r["body_estimation"].(map[string]interface{}); ok {
+			if bodyRec == nil {
+				bodyRec = r
+			}
+			if v, ok := toFloat(be["body_fat_percent"]); ok {
+				bfVals = append(bfVals, v)
+			}
+			if v, ok := toFloat(be["muscle_percent"]); ok {
+				muscleVals = append(muscleVals, v)
+			}
 		}
 		latestRec = r
 	}
@@ -168,6 +187,12 @@ func buildDailySummary(date, memberID, memberName string, recs []map[string]inte
 		sum["weight_avg"] = roundTo(total/float64(len(weights)), 2)
 		sum["weight_min"] = minW
 		sum["weight_max"] = maxW
+	}
+	if len(bfVals) > 0 {
+		sum["body_fat_avg"] = roundTo(avgFloats(bfVals), 1)
+	}
+	if len(muscleVals) > 0 {
+		sum["muscle_avg"] = roundTo(avgFloats(muscleVals), 1)
 	}
 	if bodyRec != nil {
 		if v, ok := bodyRec["body_estimation"]; ok {

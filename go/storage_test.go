@@ -17,22 +17,22 @@ func TestDailyStorageRollup(t *testing.T) {
 	oldDate := nowLocal().AddDate(0, 0, -5).Format("2006-01-02")
 	today := nowLocal().Format("2006-01-02")
 
-	mk := func(date, tm string, weight float64) map[string]interface{} {
+	mk := func(date, tm string, weight, bf float64) map[string]interface{} {
 		return map[string]interface{}{
 			"time":        date + "T" + tm,
 			"member_id":   "u1",
 			"member_name": "User",
 			"weight_kg":   weight,
 			"body_estimation": map[string]interface{}{
-				"body_fat_percent": 18.0,
+				"body_fat_percent": bf,
 				"muscle_percent":   78.0,
 			},
 		}
 	}
 	recs := []map[string]interface{}{
-		mk(oldDate, "08:00:00", 70.5),
-		mk(oldDate, "20:00:00", 71.1),
-		mk(today, "09:00:00", 70.8),
+		mk(oldDate, "08:00:00", 70.5, 18.0),
+		mk(oldDate, "20:00:00", 71.1, 20.0),
+		mk(today, "09:00:00", 70.8, 19.0),
 	}
 	legacy := filepath.Join(dir, legacyName)
 	f, err := os.Create(legacy)
@@ -71,6 +71,9 @@ func TestDailyStorageRollup(t *testing.T) {
 	}
 	if w, ok := toFloat(sum[0]["weight_avg"]); !ok || w != 70.8 {
 		t.Fatalf("汇总日均体重应为 70.8，实际 %v", sum[0]["weight_avg"])
+	}
+	if v, ok := toFloat(sum[0]["body_fat_avg"]); !ok || v != 19.0 {
+		t.Fatalf("汇总日均体脂应为 19.0，实际 %v", sum[0]["body_fat_avg"])
 	}
 	rows := readAllRecords()
 	if len(rows) != 2 {

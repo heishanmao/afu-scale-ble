@@ -46,7 +46,7 @@ table{border-collapse:collapse;width:100%;font-size:12px}th,td{border-bottom:1px
 .i-sub{font-size:10px;color:#999;line-height:1.35}
 .i-note{font-size:11px;color:#aaa;margin-top:8px;line-height:1.45}
 </style></head><body>
-<h1>体脂秤实时数据</h1><p class="note">R28S 常驻监听 · 踩一下即记录 · <a href="/api/data">原始数据</a> · 明细保留 3 天，更早按天汇总 · 图上一天一个点 · <span style="color:#aaa">Go v5.1</span></p>
+<h1>体脂秤实时数据</h1><p class="note">R28S 常驻监听 · 踩一下即记录 · <a href="/api/data">原始数据</a> · 明细保留 3 天，更早按天汇总 · 图上一天一个点（实线晨起值 · 虚线日均）· <span style="color:#aaa">Go v5.2</span></p>
 <div class="charts-row">
 <div class="card"><div class="i-head">体重趋势</div><div class="chart"><canvas id="c"></canvas></div><div style="margin-top:6px">秤电量：<span id="battery" class="badge">--</span><span class="note" id="batNote"></span></div></div>
 <div class="card"><div class="i-head">体脂与肌肉趋势 <span class="note">仅统计有阻抗数据的记录</span></div><div class="chart"><canvas id="c2"></canvas></div></div>
@@ -101,17 +101,37 @@ const STEPS=[
 ];
 // ===== 数据洞察：派生指标（全部基于已有数据，前端计算）=====
 let allRows=[], allMembers=[];
-// 图表只按天画：同一天多次测量取最早一次；已有日汇总直接用其代表值
+// 图表只按天画：实线取当天最早一次有效测量，虚线取当天所有测量的均值
 function dailyRows(rows){
  const map=new Map();
  rows.slice().sort((a,b)=>a.time<b.time?-1:1).forEach(x=>{
   const day=x.time.slice(0,10);
-  if(x.aggregated){ map.set(day,x); return; }
-  if(map.has(day)) return;
+  let d=map.get(day);
+  if(!d){ d={time:day+'T08:00:00',weight_kg:null,avg:null,isAgg:false,sum:0,n:0,bfSum:0,bfN:0,musSum:0,musN:0,body_estimation:null}; map.set(day,d); }
+  if(x.aggregated){
+   d.isAgg=true; d.weight_kg=x.weight_kg;
+   d.avg=(x.weight_avg!=null?x.weight_avg:x.weight_kg);
+   d.bfAvg=(x.body_fat_avg!=null?x.body_fat_avg:(x.body_estimation&&x.body_estimation.body_fat_percent));
+   d.musAvg=(x.muscle_avg!=null?x.muscle_avg:(x.body_estimation&&x.body_estimation.muscle_percent));
+   d.body_estimation=x.body_estimation;
+   return;
+  }
+  if(d.isAgg) return;
   if(!(x.weight_kg>2)) return;
-  map.set(day,{time:day+'T08:00:00',weight_kg:x.weight_kg,body_estimation:x.body_estimation});
+  d.sum+=x.weight_kg; d.n++;
+  if(d.weight_kg==null) d.weight_kg=x.weight_kg;
+  const b=x.body_estimation;
+  if(b&&b.body_fat_percent!=null){d.bfSum+=b.body_fat_percent;d.bfN++;}
+  if(b&&b.muscle_percent!=null){d.musSum+=b.muscle_percent;d.musN++;}
+  if(!d.body_estimation&&b) d.body_estimation=b;
  });
- return [...map.values()].sort((a,b)=>a.time<b.time?-1:1);
+ const out=[...map.values()].filter(x=>x.weight_kg!=null).map(x=>{
+  if(x.n>0) x.avg=Math.round(x.sum/x.n*100)/100;
+  if(x.bfN>0) x.bfAvg=Math.round(x.bfSum/x.bfN*10)/10;
+  if(x.musN>0) x.musAvg=Math.round(x.musSum/x.musN*10)/10;
+  return x;
+ });
+ return out.sort((a,b)=>a.time<b.time?-1:1);
 }
 function ageFromBirth(birth){
  if(!birth)return 0;
@@ -239,12 +259,15 @@ async function load(){
  }
  // 图表按天聚合：一天一个点，代表当天最早一次有效测量
  const daily=dailyRows(d.rows);
- const sig=JSON.stringify(daily.map(x=>[x.time,x.weight_kg,x.body_estimation&&x.body_estimation.body_fat_percent,x.body_estimation&&x.body_estimation.muscle_percent]));
+ const sig=JSON.stringify(daily.map(x=>[x.time,x.weight_kg,x.avg,x.body_estimation&&x.body_estimation.body_fat_percent,x.body_estimation&&x.body_estimation.muscle_percent,x.bfAvg,x.musAvg]));
  if(sig!==lastChartSig){
   lastChartSig=sig;
   const labels=daily.map(x=>x.time.slice(5,10));
   if(chart)chart.destroy();
-  chart=new Chart(document.getElementById('c'),{type:'line',data:{labels,datasets:[{label:'体重 kg',data:daily.map(x=>x.weight_kg),borderColor:'#2563eb',tension:.3,pointRadius:4}]},
+  chart=new Chart(document.getElementById('c'),{type:'line',data:{labels,datasets:[
+   {label:'晨起体重 kg',data:daily.map(x=>x.weight_kg),borderColor:'#2563eb',tension:.3,pointRadius:4},
+   {label:'日均体重 kg',data:daily.map(x=>x.avg),borderColor:'#9aa8bd',borderDash:[5,4],tension:.3,pointRadius:2}
+  ]},
    options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom'}}}});
   // 体脂/肌肉趋势：同样按天，只取有阻抗数据的代表记录
   const br=daily.filter(x=>x.body_estimation&&x.body_estimation.body_fat_percent!=null);
@@ -253,7 +276,9 @@ async function load(){
    labels:br.map(x=>x.time.slice(5,10)),
    datasets:[
     {label:'体脂率 %',data:br.map(x=>x.body_estimation.body_fat_percent),borderColor:'#e07b39',backgroundColor:'#e07b39',tension:.3,pointRadius:3},
-    {label:'肌肉率 %',data:br.map(x=>x.body_estimation.muscle_percent),borderColor:'#2e9e6b',backgroundColor:'#2e9e6b',tension:.3,pointRadius:3}
+    {label:'体脂日均 %',data:br.map(x=>x.bfAvg),borderColor:'#e07b39',borderDash:[5,4],tension:.3,pointRadius:2},
+    {label:'肌肉率 %',data:br.map(x=>x.body_estimation.muscle_percent),borderColor:'#2e9e6b',backgroundColor:'#2e9e6b',tension:.3,pointRadius:3},
+    {label:'肌肉日均 %',data:br.map(x=>x.musAvg),borderColor:'#2e9e6b',borderDash:[5,4],tension:.3,pointRadius:2}
    ]},
    options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom'}},scales:{y:{ticks:{callback:(v)=>v+'%'}}}}});
  }
