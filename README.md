@@ -101,6 +101,7 @@ python3 deploy_luci.py      # 可选：接入 LuCI 菜单
 - 运行日志：路由器上 `/root/afu-scale/goapp.log`
 - 数据：`/root/afu-scale/data/measurements-YYYY-MM-DD.jsonl`（每天一个明细文件）
   - 最近 3 天保留完整明细；更早的数据按「日期 + 成员」压缩成 `summary.jsonl` 里的一条，长期保留
+  - 汇总代表值取当天**最早一次有效测量**（接近晨起空腹、跨天可比），`weight_avg/min/max` 作为参考；前端图表也按天取同一个代表值
   - 旧版单文件 `measurements.jsonl` 首次启动会自动拆分，并保留 `.migrated-*` 备份
 
 ### 5. 成员配置
@@ -160,7 +161,7 @@ Docker 常驻部署见 `python-legacy/deploy/`（需 Docker + 宿主蓝牙 DBus�
 
 ## 数据格式
 
-`measurements-YYYY-MM-DD.jsonl` 每行一条 JSON；`summary.jsonl` 每行是一条按天+成员压缩后的汇总（带 `aggregated: true`、`samples`、`weight_min/max`）：
+`measurements-YYYY-MM-DD.jsonl` 每行一条 JSON；`summary.jsonl` 每行是一条按天+成员压缩后的汇总（带 `aggregated: true`、`samples`、`weight_avg/min/max`，`weight_kg` 为当天最早一次有效读数）：
 
 ```json
 {

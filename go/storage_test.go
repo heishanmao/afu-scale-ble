@@ -65,8 +65,12 @@ func TestDailyStorageRollup(t *testing.T) {
 	if sum[0]["date"] != oldDate || sum[0]["samples"] != float64(2) {
 		t.Fatalf("汇总内容不对: %v", sum[0])
 	}
-	if w, ok := toFloat(sum[0]["weight_kg"]); !ok || w != 70.8 {
-		t.Fatalf("汇总均重应为 70.8，实际 %v", sum[0]["weight_kg"])
+	// 代表值取当天最早一次（70.5），均重另存为参考值（70.8）
+	if w, ok := toFloat(sum[0]["weight_kg"]); !ok || w != 70.5 {
+		t.Fatalf("汇总代表体重应为 70.5，实际 %v", sum[0]["weight_kg"])
+	}
+	if w, ok := toFloat(sum[0]["weight_avg"]); !ok || w != 70.8 {
+		t.Fatalf("汇总日均体重应为 70.8，实际 %v", sum[0]["weight_avg"])
 	}
 	rows := readAllRecords()
 	if len(rows) != 2 {

@@ -46,7 +46,7 @@ table{border-collapse:collapse;width:100%;font-size:12px}th,td{border-bottom:1px
 .i-sub{font-size:10px;color:#999;line-height:1.35}
 .i-note{font-size:11px;color:#aaa;margin-top:8px;line-height:1.45}
 </style></head><body>
-<h1>体脂秤实时数据</h1><p class="note">R28S 常驻监听 · 踩一下即记录 · <a href="/api/data">原始数据</a> · 明细保留 3 天，更早按天汇总 · <span style="color:#aaa">Go v5</span></p>
+<h1>体脂秤实时数据</h1><p class="note">R28S 常驻监听 · 踩一下即记录 · <a href="/api/data">原始数据</a> · 明细保留 3 天，更早按天汇总 · 图上一天一个点 · <span style="color:#aaa">Go v5.1</span></p>
 <div class="charts-row">
 <div class="card"><div class="i-head">体重趋势</div><div class="chart"><canvas id="c"></canvas></div><div style="margin-top:6px">秤电量：<span id="battery" class="badge">--</span><span class="note" id="batNote"></span></div></div>
 <div class="card"><div class="i-head">体脂与肌肉趋势 <span class="note">仅统计有阻抗数据的记录</span></div><div class="chart"><canvas id="c2"></canvas></div></div>
@@ -101,6 +101,18 @@ const STEPS=[
 ];
 // ===== 数据洞察：派生指标（全部基于已有数据，前端计算）=====
 let allRows=[], allMembers=[];
+// 图表只按天画：同一天多次测量取最早一次；已有日汇总直接用其代表值
+function dailyRows(rows){
+ const map=new Map();
+ rows.slice().sort((a,b)=>a.time<b.time?-1:1).forEach(x=>{
+  const day=x.time.slice(0,10);
+  if(x.aggregated){ map.set(day,x); return; }
+  if(map.has(day)) return;
+  if(!(x.weight_kg>2)) return;
+  map.set(day,{time:day+'T08:00:00',weight_kg:x.weight_kg,body_estimation:x.body_estimation});
+ });
+ return [...map.values()].sort((a,b)=>a.time<b.time?-1:1);
+}
 function ageFromBirth(birth){
  if(!birth)return 0;
  const s=String(birth).replace(/[^\d]/g,'');
@@ -215,7 +227,8 @@ async function load(){
   const dl=(x.weight_delta===null||x.weight_delta===undefined)?'-':((x.weight_delta>0?'+':'')+x.weight_delta.toFixed(2));
   const bat=(x.battery===undefined||x.battery===null)?'-':x.battery+'%';
   const agg=x.aggregated?'<span class="agg">日汇总</span>':'';
-  return '<tr><td>'+x.time+agg+'</td><td>'+(x.member_name||'')+'</td><td>'+x.weight_kg+'</td><td>'+dl+'</td><td>'+((x.impedance||[]).join('/')||'-')+'</td><td>'+(b.body_fat_percent??'-')+'</td><td>'+(x.bmi??'-')+'</td><td>'+bat+'</td></tr>';}).join('');
+  const tip=x.aggregated?(' title="日均 '+x.weight_avg+'kg / '+x.weight_min+'-'+x.weight_max+'kg / '+x.samples+'次"'):'';
+  return '<tr><td>'+x.time+agg+'</td><td>'+(x.member_name||'')+'</td><td'+tip+'>'+x.weight_kg+'</td><td>'+dl+'</td><td>'+((x.impedance||[]).join('/')||'-')+'</td><td>'+(b.body_fat_percent??'-')+'</td><td>'+(x.bmi??'-')+'</td><td>'+bat+'</td></tr>';}).join('');
  // 顶部电量徽章：取最新一条有电量的记录
  const batRow=rows.find(x=>x.battery!==undefined&&x.battery!==null);
  if(batRow){
@@ -224,19 +237,20 @@ async function load(){
   el.className='badge'+(batRow.battery<20?' low':'');
   document.getElementById('batNote').textContent='（'+batRow.time+' 读数）';
  }
- // 数据指纹：只有真正新增/数据变化时才重建图表，避免每 3 秒闪动重绘
- const sig=JSON.stringify(d.rows.map(x=>[x.time,x.weight_kg,x.body_estimation&&x.body_estimation.body_fat_percent,x.body_estimation&&x.body_estimation.muscle_percent]));
+ // 图表按天聚合：一天一个点，代表当天最早一次有效测量
+ const daily=dailyRows(d.rows);
+ const sig=JSON.stringify(daily.map(x=>[x.time,x.weight_kg,x.body_estimation&&x.body_estimation.body_fat_percent,x.body_estimation&&x.body_estimation.muscle_percent]));
  if(sig!==lastChartSig){
   lastChartSig=sig;
-  const labels=rows.map(x=>x.aggregated?x.time.slice(5,10):x.time.slice(5,16));
+  const labels=daily.map(x=>x.time.slice(5,10));
   if(chart)chart.destroy();
-  chart=new Chart(document.getElementById('c'),{type:'line',data:{labels,datasets:[{label:'体重 kg',data:rows.map(x=>x.weight_kg),borderColor:'#2563eb',tension:.3,pointRadius:4}]},
+  chart=new Chart(document.getElementById('c'),{type:'line',data:{labels,datasets:[{label:'体重 kg',data:daily.map(x=>x.weight_kg),borderColor:'#2563eb',tension:.3,pointRadius:4}]},
    options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{position:'bottom'}}}});
-  // 体脂/肌肉趋势：只取有阻抗数据的记录，按时间正序
-  const br=rows.filter(x=>x.body_estimation&&x.body_estimation.body_fat_percent!=null).slice().reverse();
+  // 体脂/肌肉趋势：同样按天，只取有阻抗数据的代表记录
+  const br=daily.filter(x=>x.body_estimation&&x.body_estimation.body_fat_percent!=null);
   if(chart2)chart2.destroy();
   chart2=new Chart(document.getElementById('c2'),{type:'line',data:{
-   labels:br.map(x=>x.time.slice(5,16)),
+   labels:br.map(x=>x.time.slice(5,10)),
    datasets:[
     {label:'体脂率 %',data:br.map(x=>x.body_estimation.body_fat_percent),borderColor:'#e07b39',backgroundColor:'#e07b39',tension:.3,pointRadius:3},
     {label:'肌肉率 %',data:br.map(x=>x.body_estimation.muscle_percent),borderColor:'#2e9e6b',backgroundColor:'#2e9e6b',tension:.3,pointRadius:3}

@@ -113,21 +113,30 @@ func appendUniqueJSONL(path string, rec map[string]interface{}) {
 
 func buildDailySummary(date, memberID, memberName string, recs []map[string]interface{}) map[string]interface{} {
 	sort.SliceStable(recs, func(i, j int) bool { return recordTime(recs[i]) < recordTime(recs[j]) })
+	// 代表值取当天最早一次有效测量（更接近晨起空腹，跨天可比）；
+	// 体成分取当天第一条有阻抗的记录，保证体重和体脂来自同一测量条件。
+	var repRec, bodyRec, latestRec map[string]interface{}
 	weights := []float64{}
-	var latest map[string]interface{}
 	for _, r := range recs {
 		if w, ok := toFloat(r["weight_kg"]); ok && w > 2 {
+			if repRec == nil {
+				repRec = r
+			}
 			weights = append(weights, w)
 		}
-		if _, ok := r["body_estimation"]; ok {
-			latest = r
+		if _, ok := r["body_estimation"]; ok && bodyRec == nil {
+			bodyRec = r
 		}
+		latestRec = r
 	}
-	if latest == nil && len(recs) > 0 {
-		latest = recs[len(recs)-1]
+	if bodyRec == nil {
+		bodyRec = repRec
+	}
+	if latestRec == nil && len(recs) > 0 {
+		latestRec = recs[len(recs)-1]
 	}
 	sum := map[string]interface{}{
-		"time":       date + "T12:00:00",
+		"time":       date + "T08:00:00", // 只用于按天排序/展示，代表早晨那次
 		"date":       date,
 		"source":     "daily-summary",
 		"aggregated": true,
@@ -136,6 +145,14 @@ func buildDailySummary(date, memberID, memberName string, recs []map[string]inte
 	}
 	if memberName != "" {
 		sum["member_name"] = memberName
+	}
+	if repRec != nil {
+		if w, ok := toFloat(repRec["weight_kg"]); ok {
+			sum["weight_kg"] = w
+		}
+		if v, ok := repRec["bmi"]; ok {
+			sum["bmi"] = v
+		}
 	}
 	if len(weights) > 0 {
 		total, minW, maxW := 0.0, weights[0], weights[0]
@@ -148,21 +165,20 @@ func buildDailySummary(date, memberID, memberName string, recs []map[string]inte
 				maxW = w
 			}
 		}
-		sum["weight_kg"] = roundTo(total/float64(len(weights)), 2)
+		sum["weight_avg"] = roundTo(total/float64(len(weights)), 2)
 		sum["weight_min"] = minW
 		sum["weight_max"] = maxW
 	}
-	if latest != nil {
-		if v, ok := latest["body_estimation"]; ok {
+	if bodyRec != nil {
+		if v, ok := bodyRec["body_estimation"]; ok {
 			sum["body_estimation"] = v
 		}
-		if v, ok := latest["bmi"]; ok {
-			sum["bmi"] = v
-		}
-		if v, ok := latest["impedance"]; ok {
+		if v, ok := bodyRec["impedance"]; ok {
 			sum["impedance"] = v
 		}
-		if v, ok := latest["battery"]; ok {
+	}
+	if latestRec != nil {
+		if v, ok := latestRec["battery"]; ok {
 			sum["battery"] = v
 		}
 	}
