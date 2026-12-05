@@ -43,7 +43,8 @@ def main() -> None:
         ssh("docker stop afu-scale 2>/dev/null; docker rm afu-scale 2>/dev/null; echo done")
 
         print("→ 清理 BlueZ 残留连接（改成你的秤 MAC）")
-        ssh("bluetoothctl disconnect AA:BB:CC:DD:EE:FF 2>/dev/null; echo cleaned", wait=3)
+        ssh("timeout 5 bluetoothctl disconnect AA:BB:CC:DD:EE:FF 2>/dev/null; "
+            "timeout 5 bluetoothctl remove AA:BB:CC:DD:EE:FF 2>/dev/null; echo cleaned", wait=5)
 
         print("→ 上传二进制")
         sftp.put(os.path.join(os.path.dirname(__file__), BIN), REMOTE_BIN)

@@ -533,6 +533,15 @@ func waitUntil(flag *bool, timeout, tick time.Duration, drain func()) bool {
 	return *flag
 }
 
+// clearStaleScale 清理并非本服务会话持有的秤连接（进程被强杀/重启后 BlueZ 残留）。
+// 秤以为还连着就不再广播，新进程会永远扫不到它。
+func clearStaleScale(ble *BLE, path dbus.ObjectPath) {
+	logf("发现残留的秤连接（无活动会话），强制断开并移除设备对象")
+	ble.DisconnectDevice(path)
+	time.Sleep(300 * time.Millisecond)
+	ble.RemoveDevice(path)
+}
+
 func main() {
 	if err := os.MkdirAll(dataDir, 0755); err != nil {
 		logf("创建 data 目录失败: %v", err)
@@ -556,6 +565,13 @@ func main() {
 	}
 	defer ble.Close()
 
+	// 启动时清理上次进程被强杀留下的残留连接
+	if objs, err := ble.getManagedObjects(); err == nil {
+		if p, connected, _ := ble.findDevice(objs); p != "" && connected {
+			clearStaleScale(ble, p)
+		}
+	}
+
 	ble.setDiscovery(true)
 	logf("监听器启动，持续扫描体脂秤 ...")
 
@@ -564,6 +580,8 @@ func main() {
 	ticks := 0
 	scanFails := 0
 	lastHealth := time.Now()
+	inSession := false
+	lastStaleClean := time.Time{}
 	for {
 		objects, err := ble.getManagedObjects()
 		if err != nil {
@@ -595,8 +613,16 @@ func main() {
 			}
 		}
 		devPath, connected, advertising := ble.findDevice(objects)
+		// 空闲时若秤 Connected=yes，只能是被强杀/重启留下的残留连接：
+		// 秤不会广播，必须强制清掉，否则永远发现不了。
+		if devPath != "" && connected && !inSession && time.Since(lastStaleClean) > 10*time.Second {
+			lastStaleClean = time.Now()
+			clearStaleScale(ble, devPath)
+			devPath = ""
+		}
 		if devPath != "" && !connected && advertising && time.Since(lastSeen) > currentCooldown {
 			logf("发现秤 %s（广播中），开始测量", devPath)
+			inSession = true
 			// 关键：连接前先停止扫描。BlueZ 在 discovery 进行中收到 Connect
 			// 会因竞争直接 abort（le-connection-abort-by-local），必须与 bleak 一样先停再连。
 			ble.setDiscovery(false)
@@ -616,6 +642,7 @@ func main() {
 			// 关键：确认连接真的断开后再恢复扫描。若 BlueZ 卡在 Connected=yes，
 			// StartDiscovery 会超时、后续踩秤发现不了（2026-12-05 早上的故障）。
 			ble.ensureDisconnected(devPath)
+			inSession = false
 			ble.setDiscovery(true)
 			lastSeen = time.Now()
 			if len(recs) > 0 {
