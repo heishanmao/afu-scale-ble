@@ -78,7 +78,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o afu-scale-arm
 ### 2. 配置连接信息（环境变量，**不要写死口令**）
 
 ```bash
-export AFU_HOST=192.168.1.100
+export AFU_HOST='<路由器IP>'
 export AFU_SSH_USER=root
 export AFU_SSH_PASS='你的口令'
 ```
@@ -114,7 +114,7 @@ python3 deploy_luci.py      # 可选：接入 LuCI 菜单
       "id": "me",                        // 唯一标识，改名会导致历史记录匹配不上
       "name": "Me",
       "sex": "male",                     // male / female
-      "birth": "199109",                 // 支持 199109 / 1991-09 / 1991-09-15
+      "birth": "199001",                 // 支持 199001 / 1990-01 / 1990-01-15
       "height": 170,                     // cm
       "address": "AA:BB:CC:DD:EE:FF"     // 秤的 MAC；留空则用第一个成员
     }
@@ -167,7 +167,7 @@ Docker 常驻部署见 `python-legacy/deploy/`（需 Docker + 宿主蓝牙 DBus�
   "device": "aa:bb:cc:dd:ee:ff",
   "member_id": "me",
   "member_name": "Me",
-  "profile_snapshot": {"sex": "male", "birth": "199109", "age": 35, "height": 170},
+  "profile_snapshot": {"sex": "male", "birth": "199001", "age": 36, "height": 170},
   "weight_kg": 74.3,
   "stable": true,
   "battery": 100,

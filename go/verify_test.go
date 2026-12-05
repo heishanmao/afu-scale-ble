@@ -25,11 +25,11 @@ func TestProtocolAgainstPython(t *testing.T) {
 	// payload: device_type(1) + weight_encoded(4) + mode(1) + battery(1) + ... + alg(1) + unit(1)
 	frame := []byte{
 		packetWeight, 39, 0, 17, // type, device_type, length(17) big-endian
-		39,             // payload[0] device_type (decode 里 payload = [device_type] + frame[4:])
+		39,                     // payload[0] device_type (decode 里 payload = [device_type] + frame[4:])
 		0x00, 0x02, 0x41, 0x00, // weight encoded -> grams
 		1,      // mode=1
 		0, 100, // calibrationMode, battery=100 (0x64)
-		0,      // over_weight
+		0, // over_weight
 		0, 0, 0, 0, 0, 0, 0, 0,
 	}
 	// length 字段需与实际 payload 长度匹配；frame[4:4+17] 共 17 字节
@@ -51,7 +51,7 @@ func jsonStr(v interface{}) string {
 
 // TestEncodeReferenceWeight 验证参考体重编码：74.25kg -> 字节10-11 = 0x1D01 (7425)
 func TestEncodeReferenceWeight(t *testing.T) {
-	user := UserInfo{Age: 35, Height: 174, Sex: "male", Unit: 0}
+	user := UserInfo{Age: 30, Height: 170, Sex: "male", Unit: 0}
 	packets := encodeTimeAndUserInfo27(39, 1, user, 74.25, 0)
 	if len(packets) != 1 {
 		t.Fatalf("期望 1 个包，实际 %d", len(packets))
@@ -70,8 +70,8 @@ func TestEncodeReferenceWeight(t *testing.T) {
 	if weight != 7425 {
 		t.Fatalf("参考体重字节应为 7425(0x1D01)，实际 %d (bytes 10-11=%X%X)", weight, pkt[10], pkt[11])
 	}
-	if pkt[12] != 35 {
-		t.Fatalf("年龄字节应为 35(0x23)，实际 %d", pkt[12])
+	if pkt[12] != 30 {
+		t.Fatalf("年龄字节应为 30(0x1E)，实际 %d", pkt[12])
 	}
 	if pkt[13] != 1 {
 		t.Fatalf("性别字节应为 1(male)，实际 %d", pkt[13])
@@ -90,10 +90,10 @@ func TestEncodeReferenceWeight(t *testing.T) {
 // TestAgeFromBirth 验证出生日期算年龄
 func TestAgeFromBirth(t *testing.T) {
 	cases := map[string]bool{
-		"199109": true,
-		"1991-09": true,
+		"199109":     true,
+		"1991-09":    true,
 		"1991-09-15": true,
-		"1991年9月": true,
+		"1991年9月":    true,
 	}
 	for birth, wantOK := range cases {
 		got := ageFromBirth(birth)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -189,11 +190,44 @@ func (b *BLE) setDiscovery(on bool) {
 	}
 	call := callTimeout(adapterObj, adapterIface+"."+method, 5*time.Second)
 	if err := call.Err; err != nil {
+		// BlueZ 僵死时会出现 "Operation already in progress" 但实际 Discovering=no，
+		// 必须先 Stop 再 Start 才能恢复。
+		if on && strings.Contains(err.Error(), "already in progress") {
+			logf("扫描启动卡住，先 Stop 再重启")
+			_ = callTimeout(adapterObj, adapterIface+".StopDiscovery", 5*time.Second).Err
+			time.Sleep(300 * time.Millisecond)
+			if err2 := callTimeout(adapterObj, adapterIface+".StartDiscovery", 5*time.Second).Err; err2 != nil {
+				logf("重启扫描仍失败: %v", err2)
+			}
+			return
+		}
 		// AlreadyDiscovering / NotDiscovering 视为正常
 		if !strings.Contains(err.Error(), "Already") && !strings.Contains(err.Error(), "NotDiscovering") {
 			logf("扫描开关 %s 警告: %v", method, err)
 		}
 	}
+}
+
+// discoveryHealthy 检查适配器是否真的在 Discovering。
+// BlueZ 偶发僵死时 StartDiscovery 会超时但程序照常心跳，导致"看似在跑、实际发现不了秤"。
+func (b *BLE) discoveryHealthy() bool {
+	var v dbus.Variant
+	if err := callTimeout(b.conn.Object(bluezService, b.adapter), propsIface+".Get", 3*time.Second,
+		adapterIface, "Discovering").Store(&v); err != nil {
+		return false
+	}
+	if x, ok := v.Value().(bool); ok {
+		return x
+	}
+	return false
+}
+
+// RestartBluetooth 重启蓝牙守护进程（僵死时的终极自愈手段）。
+// 实测 OpenWrt 上 restart 子命令不生效（PID 不变），必须 stop + start。
+func RestartBluetooth() {
+	_ = exec.Command("/etc/init.d/bluetoothd", "stop").Run()
+	time.Sleep(1 * time.Second)
+	_ = exec.Command("/etc/init.d/bluetoothd", "start").Run()
 }
 
 func variantString(v dbus.Variant) string {
@@ -279,6 +313,36 @@ func (b *BLE) ConnectDevice(path dbus.ObjectPath) error {
 func (b *BLE) DisconnectDevice(path dbus.ObjectPath) {
 	dev := b.conn.Object(bluezService, path)
 	_ = callTimeout(dev, deviceIface+".Disconnect", 5*time.Second)
+}
+
+// isConnected 读取设备当前的 Connected 属性（对象消失视为未连接）
+func (b *BLE) isConnected(path dbus.ObjectPath) bool {
+	var v dbus.Variant
+	if err := callTimeout(b.conn.Object(bluezService, path), propsIface+".Get", 3*time.Second,
+		deviceIface, "Connected").Store(&v); err != nil {
+		return false
+	}
+	if x, ok := v.Value().(bool); ok {
+		return x
+	}
+	return false
+}
+
+// ensureDisconnected 会话结束后确保连接真的断开。
+// 实测 BlueZ 偶发 Disconnect 返回成功但设备仍 Connected=yes，此时 Scan 起不来、
+// 后续踩秤发现不了。这里轮询确认，超时就 RemoveDevice 强制清掉僵尸连接。
+func (b *BLE) ensureDisconnected(path dbus.ObjectPath) {
+	b.DisconnectDevice(path)
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if !b.isConnected(path) {
+			return
+		}
+		time.Sleep(400 * time.Millisecond)
+	}
+	logf("  连接未真正断开，强制 RemoveDevice 清理僵尸连接")
+	b.RemoveDevice(path)
+	b.DisconnectDevice(path)
 }
 
 // RemoveDevice 从 BlueZ 缓存移除设备，模拟 bleak.discover() 的"当轮广播"语义

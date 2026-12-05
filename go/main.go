@@ -14,18 +14,18 @@ import (
 )
 
 const (
-	dataDir     = "/root/afu-scale/data"
-	logFile     = "/root/afu-scale/data/measurements.jsonl"
+	dataDir      = "/root/afu-scale/data"
+	logFile      = "/root/afu-scale/data/measurements.jsonl"
 	profilesFile = "/root/afu-scale/data/profiles.json"
-	rawFile     = "/root/afu-scale/data/raw_packets.jsonl"
+	rawFile      = "/root/afu-scale/data/raw_packets.jsonl"
 
-	targetMAC   = "aa:bb:cc:dd:ee:ff"
-	scanEvery   = 1500 * time.Millisecond
-	refractory  = 60 * time.Second
-	emptyCooldown = 30 * time.Second
+	targetMAC       = "aa:bb:cc:dd:ee:ff"
+	scanEvery       = 1500 * time.Millisecond
+	refractory      = 60 * time.Second
+	emptyCooldown   = 30 * time.Second
 	maxMeasurements = 3
-	secondWait  = 5 * time.Minute
-	logEvery    = 40
+	secondWait      = 5 * time.Minute
+	logEvery        = 40
 )
 
 var logMu sync.Mutex
@@ -47,14 +47,14 @@ func logf(format string, args ...interface{}) {
 }
 
 type Member struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Sex     string `json:"sex"`
-	Birth   string `json:"birth"`
-	Age     int    `json:"age,omitempty"`
+	ID      string  `json:"id"`
+	Name    string  `json:"name"`
+	Sex     string  `json:"sex"`
+	Birth   string  `json:"birth"`
+	Age     int     `json:"age,omitempty"`
 	Height  float64 `json:"height"`
-	Address string `json:"address,omitempty"`
-	Example bool   `json:"example,omitempty"`
+	Address string  `json:"address,omitempty"`
+	Example bool    `json:"example,omitempty"`
 }
 
 func ageOf(m Member) int {
@@ -256,10 +256,10 @@ func buildRecord(weights []map[string]interface{}, adcs []map[string]interface{}
 	}
 	wv, _ := toFloat(finalW["weight_kg"])
 	rec := map[string]interface{}{
-		"time":       nowLocal().Format("2006-01-02T15:04:05"),
-		"source":     "r28s-ble",
-		"device":     mac,
-		"member_id":  member.ID,
+		"time":        nowLocal().Format("2006-01-02T15:04:05"),
+		"source":      "r28s-ble",
+		"device":      mac,
+		"member_id":   member.ID,
 		"member_name": member.Name,
 		"profile_snapshot": map[string]interface{}{
 			"sex": member.Sex, "birth": member.Birth, "age": ageOf(member), "height": member.Height,
@@ -288,7 +288,7 @@ func buildRecord(weights []map[string]interface{}, adcs []map[string]interface{}
 
 // measureSession 一次连接内连续测多次（对齐 Python measure_session）
 func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Member) []map[string]interface{} {
-	member := Member{ID: "me", Name: "我", Sex: "male", Height: 174, Birth: "1991-09"}
+	member := Member{ID: "me", Name: "Me", Sex: "male", Height: 170, Birth: "1990-01"}
 	found := false
 	for _, m := range members {
 		if strings.EqualFold(m.Address, mac) {
@@ -308,6 +308,7 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 	liveWeightSeen := false
 	offScaleSeen := false
 	onScale := false
+	var onFirstWeight func() // 首次检测到站秤时下发用户资料（连接后赋值）
 
 	// 由于一个连接内多轮，用回调处理 notify
 	processNotify := func(raw []byte) {
@@ -322,6 +323,9 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 				}
 				weights = append(weights, ev)
 				if wv > 2 {
+					if !liveWeightSeen && onFirstWeight != nil {
+						onFirstWeight() // 人真的站上去了才下发资料，避免空连接把秤带入期待态
+					}
 					liveWeightSeen = true
 					onScale = true
 				} else if onScale && wv < 2 {
@@ -387,7 +391,7 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 		if notifyStarted {
 			ble.StopNotify(notifyPath)
 		}
-		ble.DisconnectDevice(devPath)
+		ble.ensureDisconnected(devPath)
 	}()
 
 	// 连接 + GATT 服务发现打包重试：秤广播窗口短，连接太晚时服务还没枚举
@@ -444,8 +448,13 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 			time.Sleep(80 * time.Millisecond)
 		}
 	}
-	sendProfile(refWeight)
-	logf("已下发用户资料（age=%d, 参考体重=%.2fkg）", userAge, refWeight)
+	// 关键优化：不再一连上就下发资料。空等 5 分钟没人站时，若已下发资料，
+	// 秤会进入"期待测量"态，超时强行断开可能把它卡死（2026-12-05 故障）。
+	// 改为首次收到 weight 包（人真的站上去）才下发，体脂由本地算、不受影响。
+	onFirstWeight = func() {
+		sendProfile(refWeight)
+		logf("检测到站秤，已下发用户资料（age=%d, 参考体重=%.2fkg）", userAge, refWeight)
+	}
 
 	for round := 0; round < maxMeasurements; round++ {
 		if round > 0 {
@@ -531,7 +540,7 @@ func main() {
 	// 默认 profiles
 	if _, err := os.Stat(profilesFile); os.IsNotExist(err) {
 		def := map[string]interface{}{"members": []map[string]interface{}{
-			{"id": "me", "name": "我", "sex": "male", "birth": "1991-09", "height": 174, "address": "AA:BB:CC:DD:EE:FF"},
+			{"id": "me", "name": "Me", "sex": "male", "birth": "1990-01", "height": 170, "address": "AA:BB:CC:DD:EE:FF"},
 		}}
 		b, _ := json.MarshalIndent(def, "", "  ")
 		_ = os.WriteFile(profilesFile, b, 0644)
@@ -553,6 +562,8 @@ func main() {
 	lastSeen := time.Time{}
 	currentCooldown := refractory
 	ticks := 0
+	scanFails := 0
+	lastHealth := time.Now()
 	for {
 		objects, err := ble.getManagedObjects()
 		if err != nil {
@@ -563,6 +574,25 @@ func main() {
 		ticks++
 		if ticks%logEvery == 0 {
 			logf("心跳：第 %d 轮扫描，共 %d 个 BLE 对象", ticks, len(objects))
+		}
+		// 扫描健康自检（每分钟一次）：程序活着但 BlueZ 没在扫描时发现不了秤。
+		// 连续 3 次不健康 → 重启蓝牙守护进程自愈。
+		if time.Since(lastHealth) > 20*time.Second {
+			lastHealth = time.Now()
+			if !ble.discoveryHealthy() {
+				scanFails++
+				logf("扫描健康检查失败（%d/3），尝试重启扫描", scanFails)
+				ble.setDiscovery(true)
+				if scanFails >= 3 {
+					logf("扫描连续失败，重启蓝牙守护进程")
+					RestartBluetooth()
+					time.Sleep(5 * time.Second)
+					ble.setDiscovery(true)
+					scanFails = 0
+				}
+			} else {
+				scanFails = 0
+			}
 		}
 		devPath, connected, advertising := ble.findDevice(objects)
 		if devPath != "" && !connected && advertising && time.Since(lastSeen) > currentCooldown {
@@ -582,9 +612,10 @@ func main() {
 			case recs = <-sessionDone:
 			case <-time.After(20 * time.Minute):
 				logf("测量会话超时（20分钟），强制恢复监听")
-				ble.DisconnectDevice(devPath)
 			}
-			// 测量结束（已断开）后恢复扫描
+			// 关键：确认连接真的断开后再恢复扫描。若 BlueZ 卡在 Connected=yes，
+			// StartDiscovery 会超时、后续踩秤发现不了（2026-12-05 早上的故障）。
+			ble.ensureDisconnected(devPath)
 			ble.setDiscovery(true)
 			lastSeen = time.Now()
 			if len(recs) > 0 {
