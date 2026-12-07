@@ -106,20 +106,21 @@ func readAllRecords() []map[string]interface{} {
 	return rows
 }
 
-func appendUniqueJSONL(path string, rec map[string]interface{}) {
+func appendUniqueJSONL(path string, rec map[string]interface{}) bool {
 	key := recordKey(rec)
 	for _, old := range readJSONL(path) {
 		if recordKey(old) == key {
-			return
+			return false
 		}
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
 	if err != nil {
-		return
+		return false
 	}
 	defer f.Close()
 	b, _ := json.Marshal(rec)
 	_, _ = f.Write(append(b, '\n'))
+	return true
 }
 
 func buildDailySummary(date, memberID, memberName string, recs []map[string]interface{}) map[string]interface{} {
@@ -309,7 +310,10 @@ func prepareStorage() {
 func saveRecord(rec map[string]interface{}) {
 	dataMu.Lock()
 	defer dataMu.Unlock()
-	appendUniqueJSONL(detailPath(recordDate(rec)), rec)
-	logf("已写入记录: %vkg / %v", rec["weight_kg"], rec["member_name"])
+	if appendUniqueJSONL(detailPath(recordDate(rec)), rec) {
+		logf("已写入记录: %vkg / %v", rec["weight_kg"], rec["member_name"])
+	} else {
+		logf("重复记录，跳过: %vkg / %v", rec["weight_kg"], rec["member_name"])
+	}
 	rollupOldDetailsLocked()
 }

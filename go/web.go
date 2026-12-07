@@ -226,12 +226,13 @@ function showResult(r){
  if(timer)clearInterval(timer); timer=setInterval(render,1800);
  setTimeout(()=>{box.style.display='none'; if(timer)clearInterval(timer);}, steps.length*1800+2500);
 }
-async function load(){
+ async function load(){
  const r=await fetch('/api/data'); const d=await r.json();
  allRows=d.rows.slice(); allMembers=d.members||[];
+ // 成员下拉（保留当前选择）
  const msel=document.getElementById('iMember');
  const prev=msel.value;
- msel.innerHTML=allMembers.map(m=>'<option value=+m.id+>'+m.name+'</option>').join('')||'<option value=>无成员</option>';
+ msel.innerHTML=allMembers.map(m=>'<option value="'+m.id+'">'+m.name+'</option>').join('')||'<option value="">无成员</option>';
  if(prev&&allMembers.some(m=>m.id===prev))msel.value=prev;
  renderInsight();
  const rows=d.rows.slice().reverse();
@@ -279,7 +280,6 @@ async function load(){
     scales:{y:{position:'left',title:{display:true,text:'kg'}},
             y1:{position:'right',min:0,max:100,title:{display:true,text:'%'},grid:{drawOnChartArea:false}}}}});
  }
-
  if(rows.length){const t=rows[0].time; if(lastTime!==null && t!==lastTime) showResult(rows[0]); lastTime=t;}
 }
 // ===== 成员配置 =====
@@ -298,7 +298,7 @@ function memberRow(m){
   '<td><select data-f="sex"><option value="male"'+(m.sex==='male'?' selected':'')+'>男</option><option value="female"'+(m.sex==='female'?' selected':'')+'>女</option></select></td>'+
   '<td><input value="'+(m.birth||'')+'" data-f="birth" placeholder="199109"></td>'+
   '<td><input class="w-num" type="number" value="'+(m.height||'')+'" data-f="height"></td>'+
-  '<td><input value="'+(m.address||'')+'" data-f="address" placeholder="AA:BB:CC:DD:EE:FF"></td>'+
+  '<td><input value="'+(m.address||'')+'" data-f="address" placeholder="AA:BB:CC:..."></td>'+
   '<td><button class="cfg-btn danger" onclick="this.closest(\'tr\').remove()">删</button></td>';
  return tr;
 }

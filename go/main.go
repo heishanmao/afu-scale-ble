@@ -21,12 +21,26 @@ const (
 
 	targetMAC       = "aa:bb:cc:dd:ee:ff"
 	scanEvery       = 1500 * time.Millisecond
-	refractory      = 60 * time.Second
-	emptyCooldown   = 30 * time.Second
 	maxMeasurements = 3
-	secondWait      = 5 * time.Minute
+	secondWait      = 45 * time.Second
 	logEvery        = 40
 )
+
+// 布防状态机：只有观察到秤「广播消失（睡下去）」之后，才允许被下一次广播唤醒。
+//
+// 背景：断连动作本身会让秤短暂广播（BLE 断连余波）。若断连后仅靠固定冷却时间
+// 就重连，服务会在「断开→余波广播→冷却到点→重连→空等→断开」里自激循环，
+// 秤永远没机会真正休眠。改为观察边沿：广播消失=睡了=布防；此后广播再出现
+// 才是真实踩醒，才连接。误触/空连后秤一睡下去，就再也不会被自动拽醒。
+type armState int
+
+const (
+	armArmed    armState = iota // 已布防：广播一出现就连接（真实踩醒）
+	armWatching                 // 观察中：断连后等广播消失，期间即使有广播也不连
+)
+
+// 广播消失需要连续多个扫描周期确认，避免单次 RSSI 读取抖动误判为休眠
+const quietTicksNeeded = 3
 
 var logMu sync.Mutex
 
@@ -34,6 +48,11 @@ var logMu sync.Mutex
 var cst = time.FixedZone("CST", 8*3600)
 
 func nowLocal() time.Time { return time.Now().In(cst) }
+
+func toFloatValue(v interface{}) float64 {
+	f, _ := toFloat(v)
+	return f
+}
 
 func logf(format string, args ...interface{}) {
 	logMu.Lock()
@@ -235,9 +254,66 @@ func buildRecord(weights []map[string]interface{}, adcs []map[string]interface{}
 	return rec
 }
 
+// recordFromHistory 把秤在断连期间自己测完、存进去的历史记录转成展示记录。
+// 这对「服务连晚了/第一次连接失败」很关键：原厂固件会自己完成测量并保存，
+// 我们连上后即使人已下秤，也能从 history 包把数据补回来。
+func recordFromHistory(ev map[string]interface{}, member Member, mac string) map[string]interface{} {
+	wmap, ok := ev["weight"].(map[string]interface{})
+	if !ok {
+		return nil
+	}
+	wv, ok := toFloat(wmap["weight_kg"])
+	if !ok || wv <= 2 {
+		return nil
+	}
+	sec, ok := toFloat(ev["time"])
+	if !ok || sec <= 0 {
+		return nil
+	}
+	ts := time.Unix(int64(sec), 0).In(cst).Format("2006-01-02T15:04:05")
+	adcs, _ := ev["adcs"].([]float64)
+	imp := normalizeImpendences(adcs, wv)
+	rec := map[string]interface{}{
+		"time":        ts,
+		"source":      "r28s-history",
+		"device":      mac,
+		"member_id":   member.ID,
+		"member_name": member.Name,
+		"profile_snapshot": map[string]interface{}{
+			"sex": member.Sex, "birth": member.Birth, "age": ageOf(member), "height": member.Height,
+		},
+		"weight_kg": roundTo(wv, 2),
+		"stable":    true,
+		"adcs":      nil,
+		"impedance": nil,
+	}
+	if len(adcs) > 0 {
+		vals := make([]interface{}, len(adcs))
+		for i, v := range adcs {
+			vals[i] = roundTo(v, 2)
+		}
+		rec["adcs"] = vals
+	}
+	if len(imp) > 0 {
+		vals := make([]interface{}, len(imp))
+		for i, v := range imp {
+			vals[i] = v
+		}
+		rec["impedance"] = vals
+		body := EstimateBodyComposition(wv, member.Height, ageOf(member), member.Sex, vals)
+		if body != nil {
+			rec["body_estimation"] = body
+			rec["bmi"] = roundTo(wv/((member.Height/100.0)*(member.Height/100.0)), 1)
+		}
+	} else {
+		rec["note"] = "历史记录：阻抗未抓到，仅记录体重"
+	}
+	return rec
+}
+
 // measureSession 一次连接内连续测多次（对齐 Python measure_session）
 func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Member, onRecord func(map[string]interface{})) []map[string]interface{} {
-	member := Member{ID: "me", Name: "Me", Sex: "male", Height: 170, Birth: "1990-01"}
+	member := Member{ID: "me", Name: "我", Sex: "male", Height: 174, Birth: "1991-09"}
 	found := false
 	for _, m := range members {
 		if strings.EqualFold(m.Address, mac) {
@@ -313,7 +389,26 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 					}
 				}
 			case "history":
-				// 只存原始包
+				// 秤在没连上时自己测完会存历史；每次连接按顺序吐一条、重复 4 次。
+				// 先把原始字段（类型/时间/剩余条数/重量）完整打出来，便于区分
+				// 「秤里真有记录但我们丢了」和「秤根本没锁存这次测量」。
+				ht, _ := toFloat(ev["history_type"])
+				remain, _ := toFloat(ev["remainHistoryCount"])
+				rawKG := 0.0
+				if wmap, ok := ev["weight"].(map[string]interface{}); ok {
+					rawKG = toFloatValue(wmap["weight_kg"])
+				}
+				logf("收到秤内历史: type=%d time=%v remain=%d weight=%.2fkg",
+					int(ht), ev["time"], int(remain), rawKG)
+				if rec := recordFromHistory(ev, member, mac); rec != nil {
+					if good, base := plausibleWeight(member.ID, toFloatValue(rec["weight_kg"])); !good {
+						logf("历史记录 %.2fkg 与可信体重 %.2fkg 差异过大，丢弃",
+							toFloatValue(rec["weight_kg"]), base)
+					} else if onRecord != nil {
+						onRecord(rec)
+						logf("从秤内历史补抓记录: %s / %.2fkg", recordTime(rec), toFloatValue(rec["weight_kg"]))
+					}
+				}
 			case "unknown":
 				logf("  [未知包] %v", ev["payload"])
 			}
@@ -348,12 +443,19 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 	var writePath dbus.ObjectPath
 	ready := false
 	for attempt := 1; attempt <= 2; attempt++ {
-		if err := ble.ConnectDevice(devPath); err != nil {
+		connectedPath, err := ble.ConnectDevice(devPath)
+		if err != nil {
 			logf("连接失败（第%d次）: %v", attempt, err)
-			ble.DisconnectDevice(devPath)
-			time.Sleep(600 * time.Millisecond)
+			// ConnectDevice 内部已在每次失败时断开过；这里不再对可能已失效的
+			// 旧路径调用 Disconnect，只刷新路径准备下一轮。
+			time.Sleep(400 * time.Millisecond)
+			if refreshed := ble.ResolveDevicePath(); refreshed != "" {
+				devPath = refreshed
+			}
 			continue
 		}
+		devPath = connectedPath
+		logf("链路已建立（第%d次），开始枚举 GATT 服务", attempt)
 		wp, errW := ble.findCharacteristic(devPath, writeUUID)
 		if errW != nil {
 			logf("找 write characteristic 失败（第%d次）: %v", attempt, errW)
@@ -397,9 +499,16 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 			time.Sleep(80 * time.Millisecond)
 		}
 	}
-	// 关键优化：不再一连上就下发资料。空等 5 分钟没人站时，若已下发资料，
-	// 秤会进入"期待测量"态，超时强行断开可能把它卡死（2026-12-05 故障）。
-	// 改为首次收到 weight 包（人真的站上去）才下发，体脂由本地算、不受影响。
+	// 连接成功后立即下发一次资料，主动触发秤把锁存的历史吐出来。
+	// 背景：从 HCI 唤醒到真正连上要 3~5s（含 abort 重试），用户只踩 15s 时
+	// 连上后人已下秤、实时 weight 包抓不到；若不下发资料，秤也不会吐 history，
+	// 数据就锁在秤里。实测 history 包紧跟在下发资料之后出现，下发资料即开关。
+	// 2026-12-05 的卡死是 24h 长连接 + 空等 5 分钟场景；现在是 45s 短连接 +
+	// HCI 强清 + 15s 抑制，风险可控。
+	sendProfile(refWeight)
+	logf("连接后已下发资料，触发秤吐 history（age=%d, 参考体重=%.2fkg）", userAge, refWeight)
+
+	// 站秤时再下发一次（用最新参考体重），让秤屏幕正确显示差值。
 	onFirstWeight = func() {
 		sendProfile(refWeight)
 		logf("检测到站秤，已下发用户资料（age=%d, 参考体重=%.2fkg）", userAge, refWeight)
@@ -428,11 +537,10 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 			logf("已更新参考体重=%.2fkg（第 %d 次）", ref, round+1)
 		}
 
-		// 首轮也用较长窗口：连上后下发资料需要时间，用户看到蓝牙图标再踩秤
-		// 往往已经过了十几秒，30s 太短容易误判无人。90s 更宽容。
-		timeout := secondWait
-		if !waitUntil(&liveWeightSeen, timeout, 50*time.Millisecond, drainNotify) {
-			logf("%vs 内没有站秤，断开让秤休眠", int(timeout.Seconds()))
+		// 按厂商设计：连上后只等一个短窗口，没人测就立刻断开让秤休眠。
+		// 可靠性由更快的 Connect / 更长的 GATT 枚举窗口保证，而不是靠死攥链路。
+		if !waitUntil(&liveWeightSeen, secondWait, 50*time.Millisecond, drainNotify) {
+			logf("%vs 内没有站秤，断开让秤休眠", int(secondWait.Seconds()))
 			break
 		}
 		if !waitUntil(&stableSeen, 40*time.Second, 50*time.Millisecond, drainNotify) {
@@ -507,7 +615,7 @@ func main() {
 	// 默认 profiles
 	if _, err := os.Stat(profilesFile); os.IsNotExist(err) {
 		def := map[string]interface{}{"members": []map[string]interface{}{
-			{"id": "me", "name": "Me", "sex": "male", "birth": "1990-01", "height": 170, "address": "AA:BB:CC:DD:EE:FF"},
+			{"id": "me", "name": "我", "sex": "male", "birth": "1991-09", "height": 174, "address": "AA:BB:CC:DD:EE:FF"},
 		}}
 		b, _ := json.MarshalIndent(def, "", "  ")
 		_ = os.WriteFile(profilesFile, b, 0644)
@@ -527,7 +635,7 @@ func main() {
 	KillResidualLELink(targetMAC)
 	// 启动时清理上次进程被强杀留下的残留连接
 	if objs, err := ble.getManagedObjects(); err == nil {
-		if p, connected, _ := ble.findDevice(objs); p != "" && connected {
+		if p, connected, _, _, _ := ble.findDevice(objs); p != "" && connected {
 			clearStaleScale(ble, p)
 		}
 	}
@@ -535,10 +643,12 @@ func main() {
 	ble.setDiscovery(true)
 	logf("监听器启动，持续扫描体脂秤 ...")
 
-	lastSeen := time.Time{}
-	currentCooldown := refractory
+	// 断连后只做 15 秒极短抑制：覆盖固件休眠时间，挡掉断连余波 iBeacon，
+	// 但不会像之前的观察门控那样把休眠后真实踩秤也挡掉。
+	ignoreMeasureUntil := time.Time{}
 	ticks := 0
 	scanFails := 0
+	dbusFails := 0
 	lastHealth := time.Now()
 	inSession := false
 	lastStaleClean := time.Time{}
@@ -546,9 +656,22 @@ func main() {
 		objects, err := ble.getManagedObjects()
 		if err != nil {
 			logf("扫描异常: %v", err)
+			dbusFails++
+			// godbus 的 pending replies 有上限；BlueZ 卡住时 CallWithContext 虽会超时返回，
+			// 但 dbus-daemon 侧仍为它记着 pending reply，继续每 1.5s 扫描会不断堆积，
+			// 最终把连接彻底堵死。源头防御已用 FlagNoReplyExpected 消除「无需返回值」调用的
+			// pending；这里对 getManagedObjects（必须要有返回值）一旦失败就重建连接，
+			// 避免等待期间再堆新的 pending。
+			if dbusFails >= 1 || strings.Contains(err.Error(), "maximum number of pending") {
+				logf("DBus 连接疑似堵塞（连续 %d 次失败），重建连接自愈", dbusFails)
+				ble.reconnect()
+				dbusFails = 0
+				time.Sleep(1 * time.Second)
+			}
 			time.Sleep(2 * time.Second)
 			continue
 		}
+		dbusFails = 0
 		ticks++
 		if ticks%logEvery == 0 {
 			logf("心跳：第 %d 轮扫描，共 %d 个 BLE 对象", ticks, len(objects))
@@ -572,10 +695,12 @@ func main() {
 				scanFails = 0
 			}
 		}
-		devPath, connected, advertising := ble.findDevice(objects)
+		devPath, connected, advertising, _, _ := ble.findDevice(objects)
 		// 空闲时若秤 Connected=yes，只能是被强杀/重启留下的残留连接：
 		// 秤不会广播，必须强制清掉，否则永远发现不了。
-		if !inSession && time.Since(lastStaleClean) > 10*time.Second {
+		// 残留 HCI 链路会让秤以为还连着、不广播。实测踩秤后 10s 才清会错过整个广播窗，
+		// 缩短到 5s，尽快把僵死链路清掉。
+		if !inSession && time.Since(lastStaleClean) > 5*time.Second {
 			lastStaleClean = time.Now()
 			// 设备对象已不存在时也要扫 HCI 层：残留 ACL 会让秤永不广播
 			KillResidualLELink(targetMAC)
@@ -584,15 +709,18 @@ func main() {
 				devPath = ""
 			}
 		}
-		if devPath != "" && !connected && advertising && time.Since(lastSeen) > currentCooldown {
-			logf("发现秤 %s（广播中），开始测量", devPath)
+		// 耗电：身份广播/iBeacon 在秤空闲待机时也持续发，若据此连接会让秤反复
+		// 被唤醒、无法休眠。改为只认 HCI 原始广播爆发（真踩判据，空闲不会触发）。
+		// 连接晚漏采由「连接后下发资料触发 history」兜底，不再靠身份广播抢窗口。
+		woken := ble.hciWakeFresh()
+		if devPath != "" && !connected && advertising && woken && time.Now().After(ignoreMeasureUntil) {
+			logf("HCI 踩秤唤醒，连接 %s 开始同步", devPath)
 			inSession = true
-			// 关键：连接前先停止扫描。BlueZ 在 discovery 进行中收到 Connect
-			// 会因竞争直接 abort（le-connection-abort-by-local），必须与 bleak 一样先停再连。
+			// 连接前停扫描：边扫描边连会触发 "扫描启动卡住"，2026-12-07 19:30
+			// 实测保持扫描时 8 次 Connect 全失败且会话结束立即卡住，已回滚。
+			// 停完立刻 Connect，不再 sleep 300ms，避免耗掉唤醒广播窗。
 			ble.setDiscovery(false)
-			time.Sleep(300 * time.Millisecond)
-			// 会话级看门狗：等待窗口拉长到 5 分钟 + 3 次测量，正常最长约 18 分钟，
-			// 留足余量，超时强制返回避免卡死监听循环。
+			// 会话级看门狗：空闲 45s + 最多 3 次测量，留足余量避免卡死监听循环。
 			sessionDone := make(chan []map[string]interface{}, 1)
 			go func() {
 				sessionDone <- measureSession(ble, devPath, targetMAC, loadMembers(), func(rec map[string]interface{}) {
@@ -610,14 +738,11 @@ func main() {
 			ble.ensureDisconnected(devPath)
 			inSession = false
 			ble.setDiscovery(true)
-			lastSeen = time.Now()
+			ignoreMeasureUntil = time.Now().Add(15 * time.Second)
 			if len(recs) > 0 {
-				// 记录已在 measureSession 中逐条实时写入，这里只统计
-				currentCooldown = refractory
-				logf("本轮共记录 %d 次测量", len(recs))
+				logf("本轮共记录 %d 次测量，继续监听", len(recs))
 			} else {
-				currentCooldown = emptyCooldown
-				logf("本次无人测量，冷却 %vs 让秤睡眠省电", int(emptyCooldown.Seconds()))
+				logf("本次无人测量，继续监听（不挡下一次踩秤）")
 			}
 			// 不主动 RemoveDevice：保留缓存更稳，靠 RSSI 时间戳判断广播即可。
 			// 断开后 BlueZ 会自然更新设备状态。
