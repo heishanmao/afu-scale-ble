@@ -667,12 +667,18 @@ func (b *BLE) RemoveDevice(path dbus.ObjectPath) {
 // 连接后 BlueZ 需要时间做 GATT 服务发现，因此轮询等待（模拟 bleak 的 get_services 行为）。
 func (b *BLE) findCharacteristic(devPath dbus.ObjectPath, uuid string) (dbus.ObjectPath, error) {
 	uuid = strings.ToLower(uuid)
-	// 实测 OpenWrt 上 GATT 服务树有时要十几秒才枚举完，12s 会误判失败，
-	// 然后断开重连，秤早就睡了。放宽到 25s，只要链路还在就等得到。
-	deadline := time.Now().Add(25 * time.Second)
+	// 实测正常枚举 1-3s；枚举卡住的真实原因往往是链路已掉（秤在短广播窗末尾
+	// 休眠），死等 25s 只会耗掉用户的站秤窗口。改为 10s 上限 + 周期性检查
+	// Connected，链路掉了立即返回让上层快速重连。
+	deadline := time.Now().Add(10 * time.Second)
 	var lastErr error
 	lastLogged := time.Time{}
+	polls := 0
 	for {
+		polls++
+		if polls%2 == 0 && !b.isConnected(devPath) {
+			return "", fmt.Errorf("链路已掉，需重连")
+		}
 		objects, err := b.getManagedObjects()
 		if err != nil {
 			lastErr = err

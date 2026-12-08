@@ -442,7 +442,7 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 	// 出来，findCharacteristic 会失败。断开重连一次通常就能拿到完整服务表。
 	var writePath dbus.ObjectPath
 	ready := false
-	for attempt := 1; attempt <= 2; attempt++ {
+	for attempt := 1; attempt <= 3; attempt++ {
 		connectedPath, err := ble.ConnectDevice(devPath)
 		if err != nil {
 			logf("连接失败（第%d次）: %v", attempt, err)
@@ -460,21 +460,25 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 		if errW != nil {
 			logf("找 write characteristic 失败（第%d次）: %v", attempt, errW)
 			ble.DisconnectDevice(devPath)
-			time.Sleep(600 * time.Millisecond)
+			if !strings.Contains(errW.Error(), "链路已掉") {
+				time.Sleep(600 * time.Millisecond)
+			}
 			continue
 		}
 		np, errN := ble.findCharacteristic(devPath, notifyUUID)
 		if errN != nil {
 			logf("找 notify characteristic 失败（第%d次）: %v", attempt, errN)
 			ble.DisconnectDevice(devPath)
-			time.Sleep(600 * time.Millisecond)
+			if !strings.Contains(errN.Error(), "链路已掉") {
+				time.Sleep(600 * time.Millisecond)
+			}
 			continue
 		}
 		writePath, notifyPath, ready = wp, np, true
 		break
 	}
 	if !ready {
-		logf("连接/服务发现两轮均失败，本轮放弃")
+		logf("连接/服务发现三轮均失败，本轮放弃")
 		return nil
 	}
 	logf("已连接 %s，等待站秤（成员: %s）...", mac, member.Name)
