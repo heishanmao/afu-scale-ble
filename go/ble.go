@@ -566,17 +566,24 @@ func (b *BLE) ResolveDevicePath() dbus.ObjectPath {
 }
 
 const (
-	connectAttemptTimeout = 3 * time.Second
-	connectAttempts       = 4
+	// 日志显示：成功的 Connect 都在 1s 内返回，3s 超时没有收益，只会浪费短广播窗。
+	// 改成 2s×6：总时长基本不变，但窗口内的尝试次数翻倍。
+	connectAttemptTimeout = 2 * time.Second
+	connectAttempts       = 6
+	// CallWithContext 超时后 dbus-daemon 侧仍记着 pending reply（默认上限 64），
+	// 密集重试会让它们在一次会话内堆积。每失败 3 次重建一次连接，把 pending 清掉。
+	connectReconnectAfter = 3
 )
 
-// ConnectDevice 连接秤，用多次短超时抢秤的唤醒广播窗。
+// ConnectDevice 连接秤，用密集短超时抢秤的唤醒广播窗。
 // 之前单次 10s 超时会把十几秒的广播窗一次耗光；超时后 Device1 对象消失，
-// 后续重试打在僵尸路径上，形成"连不上"的主要故障。现在 3s×4 次，
-// 每次失败后重新解析路径，并返回实际成功的路径给调用方。
+// 后续重试打在僵尸路径上，形成"连不上"的主要故障。现在 2s×6 次，
+// 每次失败后重新解析路径，每 3 次失败重建 DBus 连接清除 pending，
+// 并返回实际成功的路径给调用方。
 // 主循环在调用本函数前已经 StopDiscovery，这里不再重复停扫描。
 func (b *BLE) ConnectDevice(path dbus.ObjectPath) (dbus.ObjectPath, error) {
 	var lastErr error
+	consecutiveFails := 0
 	for attempt := 1; attempt <= connectAttempts; attempt++ {
 		if path == "" {
 			path = b.ResolveDevicePath()
@@ -601,8 +608,13 @@ func (b *BLE) ConnectDevice(path dbus.ObjectPath) (dbus.ObjectPath, error) {
 			// 半连接状态需先断开再重试；用 NoReply 避免 BlueZ 卡住时堆积 pending。
 			callNoReply(dev, deviceIface+".Disconnect")
 		}
+		consecutiveFails++
 		path = ""
-		time.Sleep(250 * time.Millisecond)
+		if consecutiveFails%connectReconnectAfter == 0 {
+			logf("  连续 %d 次连接失败，重建 DBus 连接清除 pending", consecutiveFails)
+			b.reconnect()
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 	return "", lastErr
 }
