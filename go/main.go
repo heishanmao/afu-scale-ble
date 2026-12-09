@@ -329,6 +329,7 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 	proto := &Scale27Protocol{}
 	var weights []map[string]interface{}
 	var adcs []map[string]interface{}
+	var pendingHistory []map[string]interface{}
 	stableSeen := false
 	liveWeightSeen := false
 	offScaleSeen := false
@@ -404,9 +405,14 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 					if good, base := plausibleWeight(member.ID, toFloatValue(rec["weight_kg"])); !good {
 						logf("历史记录 %.2fkg 与可信体重 %.2fkg 差异过大，丢弃",
 							toFloatValue(rec["weight_kg"]), base)
-					} else if onRecord != nil {
-						onRecord(rec)
-						logf("从秤内历史补抓记录: %s / %.2fkg", recordTime(rec), toFloatValue(rec["weight_kg"]))
+					} else {
+						// 2026-12-09：连接后下发资料会立刻吐出秤里保存的旧记录。
+						// 若本轮已经抓到实时测量，不能再把这些旧记录写进明细，
+						// 否则用户今天踩一次，12-07 的历史会跟着冒出来。
+						// 先暂存，等本轮结束再决定：只有完全没抓到实时测量时才补抓 history。
+						pendingHistory = append(pendingHistory, rec)
+						logf("暂存秤内历史: %s / %.2fkg（待本轮结束时决定）",
+							recordTime(rec), toFloatValue(rec["weight_kg"]))
 					}
 				}
 			case "unknown":
@@ -429,7 +435,7 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 	}
 
 	var records []map[string]interface{}
-	var notifyPath dbus.ObjectPath
+	var writePath, notifyPath dbus.ObjectPath
 	notifyStarted := false
 	defer func() {
 		if notifyStarted {
@@ -438,9 +444,33 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 		ble.ensureDisconnected(devPath)
 	}()
 
-	// 连接 + GATT 服务发现打包重试：秤广播窗口短，连接太晚时服务还没枚举
-	// 出来，findCharacteristic 会失败。断开重连一次通常就能拿到完整服务表。
-	var writePath dbus.ObjectPath
+	deviceType := 39
+	protocolVer := 1
+	userAge := ageOf(member)
+	refWeight := lastWeightFor(member.ID)
+	// sendProfile 同时充当"写探测"：只有 WriteValue 真正成功才算链路可用。
+	// 2026-12-09：Device1.Connected=yes 和缓存的 GATT 服务树都可能残留，
+	// 旧代码只要枚举到 characteristic 就进会话，随后 WriteValue 报
+	// "Not connected"，白等 45s 错过整个踩秤窗口。现在写失败即判假连接。
+	sendProfile := func(ref float64) bool {
+		user := UserInfo{Age: userAge, Height: int(member.Height), Sex: member.Sex, Unit: 0}
+		packets := encodeTimeAndUserInfo27(deviceType, protocolVer, user, ref, 0)
+		ok := true
+		for _, p := range packets {
+			if err := ble.WriteValue(writePath, p); err != nil {
+				logf("下发资料失败: %v", err)
+				ok = false
+				break
+			}
+			time.Sleep(80 * time.Millisecond)
+		}
+		return ok
+	}
+
+	// 连接 + GATT 服务发现 + 写探测打包重试：秤广播窗口短，连接太晚时服务
+	// 还没枚举出来，findCharacteristic 会失败。断开重连通常就能拿到完整服务表。
+	// 2026-12-08：加到 3 轮——首轮常因链路假连接（枚举卡住）浪费一个窗口，
+	// 留出第 3 轮给"踩下去这一次"抓到实时包，避免只从 history 补到体重。
 	ready := false
 	for attempt := 1; attempt <= 3; attempt++ {
 		connectedPath, err := ble.ConnectDevice(devPath)
@@ -459,22 +489,64 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 		wp, errW := ble.findCharacteristic(devPath, writeUUID)
 		if errW != nil {
 			logf("找 write characteristic 失败（第%d次）: %v", attempt, errW)
+			// 2026-12-09：GATT 枚举报"链路已掉"时，BlueZ 的 Device1.Connected
+			// 常残留 yes（半连接），下一轮 ConnectDevice 会秒回 AlreadyConnected
+			// 却拿不到服务树，白耗整个广播窗。必须按 HCI handle 强制断链，
+			// 让 BlueZ 回到真未连接状态，下一轮才是真正的新连接。
+			linkGone := strings.Contains(errW.Error(), "链路已掉")
 			ble.DisconnectDevice(devPath)
-			if !strings.Contains(errW.Error(), "链路已掉") {
-				time.Sleep(600 * time.Millisecond)
+			if linkGone {
+				KillResidualLELink(mac)
+				// 断链后刷新路径：旧 Device1 对象可能已被 BlueZ 回收
+				if refreshed := ble.ResolveDevicePath(); refreshed != "" {
+					devPath = refreshed
+				}
 			}
+			time.Sleep(300 * time.Millisecond)
 			continue
 		}
 		np, errN := ble.findCharacteristic(devPath, notifyUUID)
 		if errN != nil {
 			logf("找 notify characteristic 失败（第%d次）: %v", attempt, errN)
+			linkGone := strings.Contains(errN.Error(), "链路已掉")
 			ble.DisconnectDevice(devPath)
-			if !strings.Contains(errN.Error(), "链路已掉") {
-				time.Sleep(600 * time.Millisecond)
+			if linkGone {
+				KillResidualLELink(mac)
+				if refreshed := ble.ResolveDevicePath(); refreshed != "" {
+					devPath = refreshed
+				}
 			}
+			time.Sleep(300 * time.Millisecond)
 			continue
 		}
-		writePath, notifyPath, ready = wp, np, true
+		writePath, notifyPath = wp, np
+		if err := ble.StartNotify(notifyPath); err != nil {
+			logf("启动 notify 失败（第%d次，按假连接处理）: %v", attempt, err)
+			ble.DisconnectDevice(devPath)
+			KillResidualLELink(mac)
+			if refreshed := ble.ResolveDevicePath(); refreshed != "" {
+				devPath = refreshed
+			}
+			time.Sleep(300 * time.Millisecond)
+			continue
+		}
+		notifyStarted = true
+		// 真正的就绪判据：下发资料写成功。连接后立刻下发一次，主动触发秤
+		// 把锁存的历史吐出来（用户只踩 15s 时实时包常抓不到，靠 history 兜底）。
+		if !sendProfile(refWeight) {
+			logf("写探测失败（第%d次），判定假连接，强制断链重连", attempt)
+			ble.StopNotify(notifyPath)
+			notifyStarted = false
+			ble.DisconnectDevice(devPath)
+			KillResidualLELink(mac)
+			if refreshed := ble.ResolveDevicePath(); refreshed != "" {
+				devPath = refreshed
+			}
+			time.Sleep(300 * time.Millisecond)
+			continue
+		}
+		ready = true
+		logf("连接后已下发资料，触发秤吐 history（age=%d, 参考体重=%.2fkg）", userAge, refWeight)
 		break
 	}
 	if !ready {
@@ -482,35 +554,6 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 		return nil
 	}
 	logf("已连接 %s，等待站秤（成员: %s）...", mac, member.Name)
-
-	if err := ble.StartNotify(notifyPath); err != nil {
-		logf("启动 notify 失败: %v", err)
-		return nil
-	}
-	notifyStarted = true
-
-	deviceType := 39
-	protocolVer := 1
-	userAge := ageOf(member)
-	refWeight := lastWeightFor(member.ID)
-	sendProfile := func(ref float64) {
-		user := UserInfo{Age: userAge, Height: int(member.Height), Sex: member.Sex, Unit: 0}
-		packets := encodeTimeAndUserInfo27(deviceType, protocolVer, user, ref, 0)
-		for _, p := range packets {
-			if err := ble.WriteValue(writePath, p); err != nil {
-				logf("下发资料失败: %v", err)
-			}
-			time.Sleep(80 * time.Millisecond)
-		}
-	}
-	// 连接成功后立即下发一次资料，主动触发秤把锁存的历史吐出来。
-	// 背景：从 HCI 唤醒到真正连上要 3~5s（含 abort 重试），用户只踩 15s 时
-	// 连上后人已下秤、实时 weight 包抓不到；若不下发资料，秤也不会吐 history，
-	// 数据就锁在秤里。实测 history 包紧跟在下发资料之后出现，下发资料即开关。
-	// 2026-12-05 的卡死是 24h 长连接 + 空等 5 分钟场景；现在是 45s 短连接 +
-	// HCI 强清 + 15s 抑制，风险可控。
-	sendProfile(refWeight)
-	logf("连接后已下发资料，触发秤吐 history（age=%d, 参考体重=%.2fkg）", userAge, refWeight)
 
 	// 站秤时再下发一次（用最新参考体重），让秤屏幕正确显示差值。
 	onFirstWeight = func() {
@@ -582,6 +625,23 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 			}
 		}
 		time.Sleep(2 * time.Second)
+	}
+
+	// 历史兜底：只有在本次会话完全没有抓到实时测量时才落盘。
+	// 同一个 history 包固件会重复吐 4 次，appendUniqueJSONL 会负责去重。
+	if len(pendingHistory) > 0 {
+		if len(records) == 0 {
+			for _, rec := range pendingHistory {
+				if onRecord != nil {
+					onRecord(rec)
+				}
+				logf("从秤内历史补抓记录: %s / %.2fkg",
+					recordTime(rec), toFloatValue(rec["weight_kg"]))
+			}
+		} else {
+			logf("本轮已有 %d 条实时记录，丢弃 %d 条秤内历史回放，避免写入旧数据",
+				len(records), len(pendingHistory))
+		}
 	}
 	return records
 }

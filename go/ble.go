@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -49,12 +50,14 @@ const (
 	// PropertiesChanged / InterfacesAdded 信号的设备才算在广播。
 	advFreshWindow = 8 * time.Second
 
-	// HCI 唤醒判据：2026-12-07 带时间戳抓包显示，空闲时目标广播 1~6 个/5s，
-	// 踩秤唤醒时可达 29 个/5s（含 8 个 SCAN_RSP）。阈值演进 10→8→7：
-	// 10/8 会漏掉只产生 6~9 个广播的弱踩秤；6 会被空闲峰值 6 直接误触发、
-	// 让秤反复唤醒耗电。7 卡在空闲峰值 6 之上一档，兼顾省电与弱踩秤捕捉。
+	// HCI 唤醒判据：2026-12-09 抓包确认两种广播可在 HCI 层直接区分：
+	//   空闲身份广播 = ADV_IND + "Unknown type 0xff with 9 bytes data"
+	//   踩秤唤醒广播 = ADV_IND + "Unknown type 0xff with 25 bytes data"（Apple iBeacon）
+	// 旧判据把所有目标 MAC 广播都计数，空闲长期贴着 7/5s，阈值只能卡在 8；
+	// 但 -91 弱信号下真踩秤也只能数到 7，反而漏采。改为只计踩秤 iBeacon，
+	// 空闲数不到 2 个/5s，因此阈值降到 2 既能抓弱踩秤又不会误唤醒。
 	hciWakeWindow    = 5 * time.Second
-	hciWakeMinEvents = 7
+	hciWakeMinEvents = 2
 )
 
 type managedObject = map[string]map[string]dbus.Variant
@@ -144,33 +147,58 @@ func (b *BLE) startHCIMonitor() {
 			scanner := bufio.NewScanner(out)
 			scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 			needle := "bdaddr " + b.targetMAC
+			// hcidump 每个 HCI event 是一个块；按完整块判断，避免把目标 MAC 和
+			// 随后其它设备的广播数据混在一起。只认可连接 ADV_IND 里的 iBeacon
+			// 厂商数据（25 bytes），空闲身份广播是 9 bytes，不再计数。
+			var block []string
+			countWakeBlock := func() {
+				if len(block) == 0 {
+					return
+				}
+				hasMAC, hasADV, hasWake := false, false, false
+				for _, l := range block {
+					if strings.Contains(l, needle) {
+						hasMAC = true
+					}
+					if strings.Contains(l, "adv_ind - connectable undirected advertising") {
+						hasADV = true
+					}
+					if strings.Contains(l, "unknown type 0xff with 25 bytes data") {
+						hasWake = true
+					}
+				}
+				if hasMAC && hasADV && hasWake {
+					now := time.Now()
+					b.hciAdvMu.Lock()
+					b.hciAdvTimes = append(b.hciAdvTimes, now)
+					cutoff := now.Add(-hciWakeWindow)
+					i := 0
+					for i < len(b.hciAdvTimes) && b.hciAdvTimes[i].Before(cutoff) {
+						i++
+					}
+					b.hciAdvTimes = b.hciAdvTimes[i:]
+					if len(b.hciAdvTimes) >= hciWakeMinEvents {
+						b.hciWakeAt = now
+						if now.Sub(b.hciLastLog) > 10*time.Second {
+							b.hciLastLog = now
+							logf("HCI 检测到踩秤 iBeacon 广播爆发（%d 个/%v）", len(b.hciAdvTimes), hciWakeWindow)
+						}
+					} else if len(b.hciAdvTimes) >= hciWakeMinEvents-1 && now.Sub(b.hciLastNearLog) > 10*time.Second {
+						b.hciLastNearLog = now
+						logf("HCI 踩秤 iBeacon 计数 %d/%v，未达唤醒阈值 %d", len(b.hciAdvTimes), hciWakeWindow, hciWakeMinEvents)
+					}
+					b.hciAdvMu.Unlock()
+				}
+				block = block[:0]
+			}
 			for scanner.Scan() {
 				line := strings.ToLower(scanner.Text())
-				if !strings.Contains(line, needle) {
-					continue
+				if strings.HasPrefix(line, "> hci event:") {
+					countWakeBlock()
 				}
-				now := time.Now()
-				b.hciAdvMu.Lock()
-				b.hciAdvTimes = append(b.hciAdvTimes, now)
-				cutoff := now.Add(-hciWakeWindow)
-				i := 0
-				for i < len(b.hciAdvTimes) && b.hciAdvTimes[i].Before(cutoff) {
-					i++
-				}
-				b.hciAdvTimes = b.hciAdvTimes[i:]
-				if len(b.hciAdvTimes) >= hciWakeMinEvents {
-					b.hciWakeAt = now
-					if now.Sub(b.hciLastLog) > 10*time.Second {
-						b.hciLastLog = now
-						logf("HCI 检测到唤醒广播爆发（%d 个/%v）", len(b.hciAdvTimes), hciWakeWindow)
-					}
-				} else if len(b.hciAdvTimes) >= hciWakeMinEvents-1 && now.Sub(b.hciLastNearLog) > 10*time.Second {
-					// 记录「差一个就触发」的踩秤，便于判断阈值是否还偏高。
-					b.hciLastNearLog = now
-					logf("HCI 广播计数 %d/%v，未达唤醒阈值 %d", len(b.hciAdvTimes), hciWakeWindow, hciWakeMinEvents)
-				}
-				b.hciAdvMu.Unlock()
+				block = append(block, line)
 			}
+			countWakeBlock()
 			_ = cmd.Wait()
 			b.hciAdvMu.Lock()
 			b.hciCmd = nil
@@ -566,20 +594,66 @@ func (b *BLE) ResolveDevicePath() dbus.ObjectPath {
 }
 
 const (
-	// 日志显示：成功的 Connect 都在 1s 内返回，3s 超时没有收益，只会浪费短广播窗。
+	// 2026-12-08 日志：09:36 连续 3 次 3s 超时把短广播窗耗光，第 4 次对象已消失；
+	// 而 10:19 成功的那次 Connect 在 1s 内返回。说明 3s 超时没有收益，只是少了一倍重试机会。
 	// 改成 2s×6：总时长基本不变，但窗口内的尝试次数翻倍。
 	connectAttemptTimeout = 2 * time.Second
 	connectAttempts       = 6
+	// 2026-12-09：context deadline exceeded 只是本地不再等，BlueZ 侧 Connect 可能
+	// 仍在进行；旧逻辑立刻 Disconnect 会把本来能成的连接硬掐断。超时后先给一段
+	// 宽限期轮询 Connected，确认没连上才断开重试。
+	connectGraceAfterTimeout = 2500 * time.Millisecond
 	// CallWithContext 超时后 dbus-daemon 侧仍记着 pending reply（默认上限 64），
 	// 密集重试会让它们在一次会话内堆积。每失败 3 次重建一次连接，把 pending 清掉。
 	connectReconnectAfter = 3
 )
+
+// leccFallbackEnabled 是否启用 HCI 层直连兜底（探索性功能）。
+// 默认关闭；设置环境变量 AFU_LECC_FALLBACK=1 才启用。
+// 背景：DBus Device1.Connect 在秤短广播窗下经常 context deadline exceeded，
+// 底层用 hcitool lecc 直接发 HCI create-connection，绕过 BlueZ 用户态的
+// DBus 排队/超时，理论上能更快抢到广播窗。
+func leccFallbackEnabled() bool {
+	return os.Getenv("AFU_LECC_FALLBACK") == "1"
+}
+
+// tryLeccConnect 用 hcitool lecc 在 HCI 层直连秤，然后等 BlueZ 认账。
+// 秤是 public 地址（bluetoothctl info 已确认），无需 --random。
+// 返回 (路径, 是否成功)：成功后 BlueZ 应自动创建/更新 Device1 对象并
+// 发起 GATT 服务发现，后续 findCharacteristic 可照常工作。
+func (b *BLE) tryLeccConnect() (dbus.ObjectPath, bool) {
+	cmd := exec.Command("hcitool", "lecc", b.targetMAC)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		logf("  [lecc] HCI 直连失败: %v (%s)", err, strings.TrimSpace(string(out)))
+		return "", false
+	}
+	handle := strings.TrimSpace(string(out))
+	logf("  [lecc] HCI 链路已建立: %s，等待 BlueZ 认账...", handle)
+
+	// BlueZ 需要几百毫秒到几秒把 HCI 链路映射成 Device1.Connected=yes 并枚举 GATT。
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if p := b.ResolveDevicePath(); p != "" && b.isConnected(p) {
+			logf("  [lecc] BlueZ 已认账: %s (Connected=yes)", p)
+			return p, true
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	logf("  [lecc] HCI 已连但 BlueZ 未认账（Device1.Connected 仍为 no），此路不通")
+	// 清掉可能残留的 HCI 链路，避免秤以为还连着而不广播
+	callNoReply(b.conn.Object(bluezService, b.adapter), adapterIface+".RemoveDevice", b.ResolveDevicePath())
+	KillResidualLELink(b.targetMAC)
+	return "", false
+}
 
 // ConnectDevice 连接秤，用密集短超时抢秤的唤醒广播窗。
 // 之前单次 10s 超时会把十几秒的广播窗一次耗光；超时后 Device1 对象消失，
 // 后续重试打在僵尸路径上，形成"连不上"的主要故障。现在 2s×6 次，
 // 每次失败后重新解析路径，每 3 次失败重建 DBus 连接清除 pending，
 // 并返回实际成功的路径给调用方。
+// 2026-12-09：2s 本地超时后不再立刻 Disconnect，而是再轮询 Connected 2.5s，
+// 避免把 BlueZ 侧仍在进行的握手掐断；确认没连上才断开重试。
 // 主循环在调用本函数前已经 StopDiscovery，这里不再重复停扫描。
 func (b *BLE) ConnectDevice(path dbus.ObjectPath) (dbus.ObjectPath, error) {
 	var lastErr error
@@ -603,6 +677,25 @@ func (b *BLE) ConnectDevice(path dbus.ObjectPath) (dbus.ObjectPath, error) {
 		objectGone := strings.Contains(err.Error(), "doesn't exist") || strings.Contains(err.Error(), "UnknownObject")
 		if objectGone {
 			logf("  连接尝试 %d/%d 失败: Device1 对象已消失，刷新路径", attempt, connectAttempts)
+		} else if strings.Contains(err.Error(), "context deadline exceeded") {
+			// 本地超时不代表 BlueZ 放弃。旧逻辑在这里立刻 Disconnect，实测会把
+			// 正在进行的握手硬掐断；先轮询 Connected 给握手机会。
+			logf("  连接尝试 %d/%d 本地超时，等待 BlueZ 完成握手...", attempt, connectAttempts)
+			deadline := time.Now().Add(connectGraceAfterTimeout)
+			connected := false
+			for time.Now().Before(deadline) {
+				if b.isConnectedWithin(path, 500*time.Millisecond) {
+					connected = true
+					break
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+			if connected {
+				logf("  连接尝试 %d/%d 在宽限期内连上", attempt, connectAttempts)
+				return path, nil
+			}
+			logf("  连接尝试 %d/%d 宽限期未连上，断开重试", attempt, connectAttempts)
+			callNoReply(dev, deviceIface+".Disconnect")
 		} else {
 			logf("  连接尝试 %d/%d 失败: %v", attempt, connectAttempts, err)
 			// 半连接状态需先断开再重试；用 NoReply 避免 BlueZ 卡住时堆积 pending。
@@ -615,6 +708,15 @@ func (b *BLE) ConnectDevice(path dbus.ObjectPath) (dbus.ObjectPath, error) {
 			b.reconnect()
 		}
 		time.Sleep(200 * time.Millisecond)
+	}
+	// DBus 全部失败后，尝试 HCI 层直连兜底（仅在环境变量开启时）。
+	// 这是探索性功能：若 BlueZ 能把 HCI 链路认成 Device1 并枚举 GATT，
+	// 就能救回那些 DBus Connect 一直超时的短广播窗。
+	if leccFallbackEnabled() {
+		logf("  [lecc] DBus Connect 全部失败，尝试 HCI 直连兜底")
+		if p, ok := b.tryLeccConnect(); ok {
+			return p, nil
+		}
 	}
 	return "", lastErr
 }
@@ -635,6 +737,18 @@ func (b *BLE) isConnected(path dbus.ObjectPath) bool {
 		return x
 	}
 	return false
+}
+
+// isConnectedWithin 是 isConnected 的短超时版本，用于 Connect 超时后的宽限轮询。
+// 用 500ms 超时避免 DBus 卡住时把宽限期一次耗光。
+func (b *BLE) isConnectedWithin(path dbus.ObjectPath, timeout time.Duration) bool {
+	var v dbus.Variant
+	if err := callTimeout(b.conn.Object(bluezService, path), propsIface+".Get", timeout,
+		deviceIface, "Connected").Store(&v); err != nil {
+		return false
+	}
+	x, ok := v.Value().(bool)
+	return ok && x
 }
 
 // ensureDisconnected 会话结束后确保连接真的断开。
@@ -667,8 +781,10 @@ func (b *BLE) RemoveDevice(path dbus.ObjectPath) {
 // 连接后 BlueZ 需要时间做 GATT 服务发现，因此轮询等待（模拟 bleak 的 get_services 行为）。
 func (b *BLE) findCharacteristic(devPath dbus.ObjectPath, uuid string) (dbus.ObjectPath, error) {
 	uuid = strings.ToLower(uuid)
-	// 实测正常枚举 1-3s；枚举卡住的真实原因往往是链路已掉（秤在短广播窗末尾
-	// 休眠），死等 25s 只会耗掉用户的站秤窗口。改为 10s 上限 + 周期性检查
+	// 2026-12-08：原 25s 死等是误判。实测正常枚举 1-3s；枚举卡住的真实原因
+	// 往往是链路已掉（Connect 返回成功但秤已在短广播窗末尾休眠），此时死等
+	// 25s 只会白白耗掉用户 8-10s 的站秤窗口，导致第一次测量只从 history 补到
+	// 体重（history 包不带阻抗），必须重踩第二次。改为 10s 上限 + 周期性检查
 	// Connected，链路掉了立即返回让上层快速重连。
 	deadline := time.Now().Add(10 * time.Second)
 	var lastErr error
@@ -676,6 +792,7 @@ func (b *BLE) findCharacteristic(devPath dbus.ObjectPath, uuid string) (dbus.Obj
 	polls := 0
 	for {
 		polls++
+		// 每 2 轮（约 1s）确认一次链路。真掉了就别再枚举，立刻让上层重连。
 		if polls%2 == 0 && !b.isConnected(devPath) {
 			return "", fmt.Errorf("链路已掉，需重连")
 		}
