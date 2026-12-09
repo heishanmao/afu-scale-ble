@@ -23,7 +23,13 @@ const (
 	scanEvery       = 1500 * time.Millisecond
 	maxMeasurements = 3
 	secondWait      = 45 * time.Second
-	logEvery        = 40
+	// 假唤醒快速断开：空闲时 iBeacon 也会凑够阈值2触发唤醒，连上后秤只吐
+	// history、完全没有实时体重包。旧逻辑空等 45s 才断开，加上 15s 抑制，
+	// 一次假唤醒占通道近 60s，正好挡住用户紧接着的真踩秤。现在首轮只等
+	// fakeWakeWait，收不到任何实时体重包就立即断开释放通道。
+	// 真踩秤实测连接后 5s 即出体重包，12s 是留足余量的窗口。
+	fakeWakeWait = 12 * time.Second
+	logEvery     = 40
 )
 
 // 布防状态机：只有观察到秤「广播消失（睡下去）」之后，才允许被下一次广播唤醒。
@@ -332,6 +338,7 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 	var pendingHistory []map[string]interface{}
 	stableSeen := false
 	liveWeightSeen := false
+	anyWeightSeen := false // 收到过任意实时体重包（含 <2kg 过渡值），用于识别假唤醒
 	offScaleSeen := false
 	onScale := false
 	var onFirstWeight func() // 首次检测到站秤时下发用户资料（连接后赋值）
@@ -348,6 +355,7 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 					continue
 				}
 				weights = append(weights, ev)
+				anyWeightSeen = true
 				if wv > 2 {
 					if !liveWeightSeen && onFirstWeight != nil {
 						onFirstWeight() // 人真的站上去了才下发资料，避免空连接把秤带入期待态
@@ -582,6 +590,18 @@ func measureSession(ble *BLE, devPath dbus.ObjectPath, mac string, members []Mem
 			sendProfile(ref)
 			refWeight = ref
 			logf("已更新参考体重=%.2fkg（第 %d 次）", ref, round+1)
+		}
+
+		// 首轮假唤醒快速识别：连上后先等一小段，若秤完全没吐过实时体重包
+		// （anyWeightSeen 仍 false，只有 history），说明是空闲 iBeacon 误触发，
+		// 立即断开释放通道，不再空等 45s + 15s 抑制挡住真踩秤。
+		// 真踩秤连接后 ~5s 就出体重包，12s 窗口足够；即使过渡值(<2kg)也算
+		// 有人站过，避免把慢速踩秤误判成假唤醒。
+		if round == 0 && !anyWeightSeen {
+			if !waitUntil(&anyWeightSeen, fakeWakeWait, 50*time.Millisecond, drainNotify) {
+				logf("连接后 %vs 无任何实时体重包（仅 history），判定假唤醒，立即断开", int(fakeWakeWait.Seconds()))
+				break
+			}
 		}
 
 		// 按厂商设计：连上后只等一个短窗口，没人测就立刻断开让秤休眠。
