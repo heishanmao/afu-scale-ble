@@ -50,14 +50,22 @@ const (
 	// PropertiesChanged / InterfacesAdded 信号的设备才算在广播。
 	advFreshWindow = 8 * time.Second
 
-	// HCI 唤醒判据：2026-12-09 抓包确认两种广播可在 HCI 层直接区分：
-	//   空闲身份广播 = ADV_IND + "Unknown type 0xff with 9 bytes data"
-	//   踩秤唤醒广播 = ADV_IND + "Unknown type 0xff with 25 bytes data"（Apple iBeacon）
-	// 旧判据把所有目标 MAC 广播都计数，空闲长期贴着 7/5s，阈值只能卡在 8；
-	// 但 -91 弱信号下真踩秤也只能数到 7，反而漏采。改为只计踩秤 iBeacon，
-	// 空闲数不到 2 个/5s，因此阈值降到 2 既能抓弱踩秤又不会误唤醒。
-	hciWakeWindow    = 5 * time.Second
-	hciWakeMinEvents = 2
+	// HCI 唤醒判据：只统计目标 MAC 的可连接 ADV_IND 中 Apple iBeacon 厂商数据
+	// （"Unknown type 0xff with 25 bytes data"）；空闲身份广播是 9 bytes，不计。
+	//
+	// 阈值演进：2026-12-09 定 2（当时以为空闲凑不到 2 个），结果 12-10 早上
+	// 6~12 点爆发 672 次：2 个/5s=596 次、3=54、4=18、5=2（全是空闲噪声），
+	// 真踩秤只有 2 次：13 和 22 个/5s。噪声和真踩之间有巨大鸿沟，阈值 2 把
+	// 596 次噪声全放进来，一早上假唤醒 377 次、耗电且挡住真踩秤（早两次只同步一次）。
+	//
+	// 2026-12-10 阈值 8/5s 挡掉了噪声，但 12:51 真踩只攒到 8~9 个/5s（弱信号），
+	// 光凑阈值就花掉 ~5s，再 Connect+HAN+下发资料 ~3s，等链路可用时人已下秤，
+	// 12s 假唤醒看门狗把它误杀。先改 4/3s，13:29 实测真踩只到 3 个/3s 仍未触发，
+	// 再降到 3/3s（等效 1/s）。相比早上的 2/5s=0.4/s 仍严 2.5 倍：早上 2/5s 有
+	// 596 次噪声、3/5s 只有 54 次、5/5s 仅 2 次，3/3s 只会放进极少数密集噪声。
+	// 残余假唤醒由 12s 看门狗兜底（早上一晚上 377 次已是 2/5s 的代价，不再重演）。
+	hciWakeWindow    = 3 * time.Second
+	hciWakeMinEvents = 3
 )
 
 type managedObject = map[string]map[string]dbus.Variant
@@ -660,10 +668,24 @@ func (b *BLE) ConnectDevice(path dbus.ObjectPath) (dbus.ObjectPath, error) {
 	consecutiveFails := 0
 	for attempt := 1; attempt <= connectAttempts; attempt++ {
 		if path == "" {
-			path = b.ResolveDevicePath()
+			// 秤被踩醒后 BlueZ 会先移除、再重建 Device1 对象，中间有 1~2s 空档：
+			// 2026-12-10 13:41 实测三次会话在 13:41:52~54 全部因「对象不存在」放弃，
+			// 而 13:41:54 对象又带着 iBeacon 回来了——广播窗其实还开着。
+			// 这里最多等 3s 让 InterfacesAdded 把对象带回来，别整轮白费。
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				path = b.ResolveDevicePath()
+				if path != "" {
+					break
+				}
+				if time.Now().After(deadline) {
+					lastErr = errors.New("设备对象不存在，等待下一次广播")
+					logf("  连接尝试 %d/%d 失败: %v", attempt, connectAttempts, lastErr)
+					break
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
 			if path == "" {
-				lastErr = errors.New("设备对象不存在，等待下一次广播")
-				logf("  连接尝试 %d/%d 失败: %v", attempt, connectAttempts, lastErr)
 				break
 			}
 		}

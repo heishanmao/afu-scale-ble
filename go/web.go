@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -46,7 +47,7 @@ table{border-collapse:collapse;width:100%;font-size:12px}th,td{border-bottom:1px
 .i-sub{font-size:10px;color:#999;line-height:1.35}
 .i-note{font-size:11px;color:#aaa;margin-top:8px;line-height:1.45}
 </style></head><body>
-<h1>体脂秤实时数据</h1><p class="note">R28S 常驻监听 · 踩一下即记录 · <a href="/api/data">原始数据</a> · 明细保留 3 天，更早按天汇总 · 一图双轴 · 实线晨起值 / 虚线日均 · <span style="color:#aaa">Go v5.3</span></p>
+<h1>体脂秤实时数据</h1><p class="note">R28S 常驻监听 · 踩一下即记录 · <a href="/api/data">原始数据</a> · 明细保留 1 天，更早按天汇总 · 一图双轴 · 实线晨起值 / 虚线日均 · <span style="color:#aaa">Go v5.3</span></p>
 <div class="card"><div class="i-head">体重与体成分趋势 <span class="note">左轴 kg · 右轴 % · 实线晨起值 / 虚线日均</span></div><div class="chart" style="height:230px"><canvas id="c"></canvas></div><div style="margin-top:6px">秤电量：<span id="battery" class="badge">--</span><span class="note" id="batNote"></span></div></div>
 <div class="card">
  <div class="i-head">数据洞察 <span class="note">基于最新一次完整测量</span></div>
@@ -339,12 +340,87 @@ func readRows() []map[string]interface{} {
 	return readAllRecords()
 }
 
+// publicBodyData 把内部记录裁剪成给外部前端用的身体数据视图。
+// 刻意不输出：设备 MAC、原始 ADC/阻抗、profile_snapshot 原始对象、source、stable。
+// 这些字段对前端画图没用，但会暴露设备身份和采样细节。
+func publicBodyData(rows []map[string]interface{}, days int) map[string]interface{} {
+	pick := func(rec map[string]interface{}) map[string]interface{} {
+		out := map[string]interface{}{}
+		for _, k := range []string{
+			"time", "date", "member_name", "weight_kg", "bmi",
+			"body_fat_percent", "aggregated", "samples",
+		} {
+			if v, ok := rec[k]; ok {
+				out[k] = v
+			}
+		}
+		if be, ok := rec["body_estimation"].(map[string]interface{}); ok {
+			for _, k := range []string{
+				"body_fat_percent", "fat_mass_kg", "fat_free_mass_kg",
+				"muscle_percent", "muscle_mass_kg",
+				"skeletal_muscle_percent", "skeletal_muscle_mass_kg",
+				"bone_percent", "bone_mass_kg",
+				"water_percent", "water_mass_kg",
+				"protein_percent", "protein_mass_kg",
+				"subcutaneous_fat_percent", "subcutaneous_fat_mass_kg",
+				"resistance_ohm", "model",
+			} {
+				if v, ok := be[k]; ok {
+					out[k] = v
+				}
+			}
+		}
+		return out
+	}
+
+	cutoff := ""
+	if days > 0 {
+		cutoff = nowLocal().AddDate(0, 0, -days).Format("2006-01-02")
+	}
+	history := make([]map[string]interface{}, 0, len(rows))
+	for _, rec := range rows {
+		if cutoff != "" && recordDate(rec) < cutoff {
+			continue
+		}
+		history = append(history, pick(rec))
+	}
+
+	resp := map[string]interface{}{
+		"ok":           true,
+		"generated_at": nowLocal().Format("2006-01-02T15:04:05"),
+		"history":      history,
+	}
+	if len(history) > 0 {
+		resp["latest"] = history[len(history)-1]
+	}
+	// 成员资料只留展示用字段，去掉 Address（MAC）。
+	members := make([]map[string]interface{}, 0)
+	for _, m := range loadMembers() {
+		members = append(members, map[string]interface{}{
+			"name": m.Name, "sex": m.Sex, "age": ageOf(m), "height_cm": m.Height,
+		})
+	}
+	resp["members"] = members
+	return resp
+}
+
 func startHTTP() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/data", func(w http.ResponseWriter, r *http.Request) {
-		resp := map[string]interface{}{
-			"members": loadMembers(),
-			"rows":    readRows(),
+		var resp interface{}
+		if r.URL.Query().Get("view") == "public" {
+			days := 90
+			if s := r.URL.Query().Get("days"); s != "" {
+				if n, err := strconv.Atoi(s); err == nil && n > 0 && n <= 3650 {
+					days = n
+				}
+			}
+			resp = publicBodyData(readRows(), days)
+		} else {
+			resp = map[string]interface{}{
+				"members": loadMembers(),
+				"rows":    readRows(),
+			}
 		}
 		b, _ := json.Marshal(resp)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")

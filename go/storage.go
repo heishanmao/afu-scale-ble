@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	detailKeepDays = 3
+	detailKeepDays = 1
 	detailPrefix   = "measurements-"
 	detailSuffix   = ".jsonl"
 	summaryName    = "summary.jsonl"
