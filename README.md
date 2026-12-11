@@ -99,7 +99,7 @@ python3 deploy_luci.py      # 可选：接入 LuCI 菜单
 ### 4. 查看
 
 - 页面：`http://<路由器IP>:8099/`
-- API：`/api/data`（仪表盘数据）、`/api/data?view=public&days=N`（只读身体数据，默认 90 天；不含 MAC/阻抗/原始包/成员地址）、`/api/profiles`（成员配置，GET 读 / POST 写）、`/health`
+- API：`/api/data`（仪表盘数据）、`/api/data?view=public&days=N`（卡片用只读数据：只含 Scott，按天一条 `date/weight_kg/bmi/body_fat_percent/muscle_percent/battery`，默认 90 天；不含 MAC/阻抗/原始包/成员列表）、`/api/profiles`（成员配置，GET 读 / POST 写）、`/health`
 - LuCI 菜单：`admin → 服务 → 体脂秤数据`
 - 运行日志：路由器上 `/root/afu-scale/goapp.log`
 - 数据：`/root/afu-scale/data/measurements-YYYY-MM-DD.jsonl`（每天一个明细文件）

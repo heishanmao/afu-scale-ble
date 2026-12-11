@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -340,68 +341,99 @@ func readRows() []map[string]interface{} {
 	return readAllRecords()
 }
 
-// publicBodyData 把内部记录裁剪成给外部前端用的身体数据视图。
-// 刻意不输出：设备 MAC、原始 ADC/阻抗、profile_snapshot 原始对象、source、stable。
-// 这些字段对前端画图没用，但会暴露设备身份和采样细节。
+// publicBodyData 给外部卡片用的极简视图：只保留 Scott，按天一条。
+// 字段仅 date / weight_kg / bmi / body_fat_percent / muscle_percent / battery。
+// 不输出成员列表、设备信息、原始采样和其余身体成分。
 func publicBodyData(rows []map[string]interface{}, days int) map[string]interface{} {
-	pick := func(rec map[string]interface{}) map[string]interface{} {
-		out := map[string]interface{}{}
-		for _, k := range []string{
-			"time", "date", "member_name", "weight_kg", "bmi",
-			"body_fat_percent", "aggregated", "samples",
-		} {
-			if v, ok := rec[k]; ok {
-				out[k] = v
-			}
-		}
-		if be, ok := rec["body_estimation"].(map[string]interface{}); ok {
-			for _, k := range []string{
-				"body_fat_percent", "fat_mass_kg", "fat_free_mass_kg",
-				"muscle_percent", "muscle_mass_kg",
-				"skeletal_muscle_percent", "skeletal_muscle_mass_kg",
-				"bone_percent", "bone_mass_kg",
-				"water_percent", "water_mass_kg",
-				"protein_percent", "protein_mass_kg",
-				"subcutaneous_fat_percent", "subcutaneous_fat_mass_kg",
-				"resistance_ohm", "model",
-			} {
-				if v, ok := be[k]; ok {
-					out[k] = v
-				}
-			}
-		}
-		return out
-	}
-
 	cutoff := ""
 	if days > 0 {
 		cutoff = nowLocal().AddDate(0, 0, -days).Format("2006-01-02")
 	}
-	history := make([]map[string]interface{}, 0, len(rows))
+
+	type daily struct {
+		date      string
+		weight    float64
+		bmi       float64
+		bodyFat   float64
+		musclePct float64
+		battery   float64 // -1 表示当天没有电量读数
+	}
+	byDay := map[string]*daily{}
+
 	for _, rec := range rows {
-		if cutoff != "" && recordDate(rec) < cutoff {
+		name, _ := rec["member_name"].(string)
+		if !strings.EqualFold(name, "Scott") {
 			continue
 		}
-		history = append(history, pick(rec))
+		date := recordDate(rec)
+		if cutoff != "" && date < cutoff {
+			continue
+		}
+		d, ok := byDay[date]
+		if !ok {
+			d = &daily{date: date, battery: -1}
+			byDay[date] = d
+		}
+		// 体重取当天第一条有效值（日汇总的 weight_kg 本身就是代表值）。
+		if w, ok := toFloat(rec["weight_kg"]); ok && w > 2 && d.weight == 0 {
+			d.weight = roundTo(w, 2)
+		}
+		if v, ok := toFloat(rec["bmi"]); ok && v > 0 && d.bmi == 0 {
+			d.bmi = roundTo(v, 1)
+		}
+		// 电量取当天最新一次有读数的记录。
+		if v, ok := toFloat(rec["battery"]); ok && v >= 0 {
+			d.battery = v
+		}
+		if v, ok := toFloat(rec["body_fat_percent"]); ok && v > 0 && d.bodyFat == 0 {
+			d.bodyFat = roundTo(v, 1)
+		}
+		if be, ok := rec["body_estimation"].(map[string]interface{}); ok {
+			if d.bodyFat == 0 {
+				if v, ok := toFloat(be["body_fat_percent"]); ok && v > 0 {
+					d.bodyFat = roundTo(v, 1)
+				}
+			}
+			if d.musclePct == 0 {
+				if v, ok := toFloat(be["muscle_percent"]); ok && v > 0 {
+					d.musclePct = roundTo(v, 1)
+				}
+			}
+		}
 	}
 
-	resp := map[string]interface{}{
+	keys := make([]string, 0, len(byDay))
+	for k := range byDay {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]map[string]interface{}, 0, len(keys))
+	for _, k := range keys {
+		d := byDay[k]
+		item := map[string]interface{}{"date": d.date}
+		if d.weight > 0 {
+			item["weight_kg"] = d.weight
+		}
+		if d.bmi > 0 {
+			item["bmi"] = d.bmi
+		}
+		if d.bodyFat > 0 {
+			item["body_fat_percent"] = d.bodyFat
+		}
+		if d.musclePct > 0 {
+			item["muscle_percent"] = d.musclePct
+		}
+		if d.battery >= 0 {
+			item["battery"] = d.battery
+		}
+		out = append(out, item)
+	}
+
+	return map[string]interface{}{
 		"ok":           true,
 		"generated_at": nowLocal().Format("2006-01-02T15:04:05"),
-		"history":      history,
+		"days":         out,
 	}
-	if len(history) > 0 {
-		resp["latest"] = history[len(history)-1]
-	}
-	// 成员资料只留展示用字段，去掉 Address（MAC）。
-	members := make([]map[string]interface{}, 0)
-	for _, m := range loadMembers() {
-		members = append(members, map[string]interface{}{
-			"name": m.Name, "sex": m.Sex, "age": ageOf(m), "height_cm": m.Height,
-		})
-	}
-	resp["members"] = members
-	return resp
 }
 
 func startHTTP() {
@@ -508,7 +540,7 @@ func startHTTP() {
 	})
 
 	srv := &http.Server{Addr: "0.0.0.0:8099", Handler: mux}
-	logf("HTTP 查看页已启动: http://<router-ip>:8099 (Go版)")
+	logf("HTTP 查看页已启动: http://192.168.31.2:8099 (Go版)")
 	if err := srv.ListenAndServe(); err != nil {
 		logf("HTTP 服务异常: %v", err)
 	}
