@@ -26,10 +26,10 @@ const (
 	// 假唤醒快速断开：空闲时 iBeacon 也会凑够阈值触发唤醒，连上后秤只吐
 	// history、完全没有实时体重包。首轮只等 fakeWakeWait，收不到任何实时
 	// 体重包就立即断开释放通道。
-	// 2026-12-11：真踩实测链路建立后 1~2s 就出体重包（11:51:48→49 检测到站秤），
-	// 12s 太保守。降到 5s 仍有 2~3 倍余量；配合假唤醒后缩短抑制（见会话结束处），
-	// 把一次假唤醒占通道从 27s 压到 13s，尽量不挡紧接着的真踩秤。
-	fakeWakeWait = 5 * time.Second
+	// 2026-12-11 教训：曾降到 5s，12:18 真踩被误判假唤醒断开（秤出包没那么快）；
+	// 同时把假唤醒抑制 15s→8s，触发「断连余波广播→抑制到期→再唤醒」自激循环，
+	// 每 10 秒一轮把通道占死。两者都已回退。12s 是实测安全窗口，不能压。
+	fakeWakeWait = 12 * time.Second
 	logEvery     = 40
 )
 
@@ -823,18 +823,14 @@ func main() {
 			ble.ensureDisconnected(devPath)
 			inSession = false
 			ble.setDiscovery(true)
-			// 抑制时长按会话性质分：真测完保持 15s 让秤安静休眠；
-			// 假唤醒（无实时记录）只用 8s，避免占通道过久挡住紧接着的真踩。
-			// 假唤醒从 12s 等待 + 15s 抑制 = 27s 压到 5s + 8s = 13s。
-			suppress := 8 * time.Second
+			// 断连后固定抑制 15s：足以覆盖固件休眠和断连余波 iBeacon。
+			// 2026-12-11 教训：曾按会话性质把假唤醒压到 8s，结果「余波广播→
+			// 抑制到期→再唤醒」自激循环，每 10 秒一轮把通道占死。已回退。
+			ignoreMeasureUntil = time.Now().Add(15 * time.Second)
 			if len(recs) > 0 {
-				suppress = 15 * time.Second
-			}
-			ignoreMeasureUntil = time.Now().Add(suppress)
-			if len(recs) > 0 {
-				logf("本轮共记录 %d 次测量，继续监听（抑制 %vs）", len(recs), int(suppress.Seconds()))
+				logf("本轮共记录 %d 次测量，继续监听", len(recs))
 			} else {
-				logf("本次无人测量，继续监听（假唤醒抑制 %vs，不挡下一次踩秤）", int(suppress.Seconds()))
+				logf("本次无人测量，继续监听（不挡下一次踩秤）")
 			}
 			// 不主动 RemoveDevice：保留缓存更稳，靠 RSSI 时间戳判断广播即可。
 			// 断开后 BlueZ 会自然更新设备状态。
