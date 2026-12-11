@@ -266,7 +266,11 @@ func (b *BLE) setupConnection() error {
 // reconnect 重建 DBus 连接。BlueZ 卡死时 CallWithContext 超时后底层 pending call
 // 不会从连接里移除，继续扫描会把 pending 槽位耗尽（默认 64），之后所有 DBus 调用
 // 都瞬间失败且永远不会自愈。换一条新连接是唯一可靠的恢复方式。
-func (b *BLE) reconnect() {
+// reconnect 重建 DBus 连接。restoreDiscovery=true 用于主循环扫描异常自愈；
+// 会话中（ConnectDevice 清 pending）必须传 false：主循环在连接前已 StopDiscovery，
+// 若这里擅自恢复扫描，会重现 2026-12-07「边扫边连 8 次全失败」，且扫描会不断
+// 让 Device1 对象消失/重建，制造额外的「对象不存在」。
+func (b *BLE) reconnect(restoreDiscovery bool) {
 	// 停掉旧的信号消费者，避免旧 goroutine 继续往老 channel 写
 	select {
 	case <-b.quitCh:
@@ -296,9 +300,13 @@ func (b *BLE) reconnect() {
 		logf("重建 DBus 连接后初始化失败: %v", err)
 		return
 	}
-	// 新连接上的 adapter 对象需重新开启扫描，否则重连后虽能通信但发现不了秤
-	b.setDiscovery(true)
-	logf("DBus 连接已重建，扫描已恢复")
+	if restoreDiscovery {
+		// 主循环自愈：新连接上的 adapter 对象需重新开启扫描，否则发现不了秤
+		b.setDiscovery(true)
+		logf("DBus 连接已重建，扫描已恢复")
+	} else {
+		logf("DBus 连接已重建，会话中保持扫描关闭")
+	}
 }
 
 func (b *BLE) Close() {
@@ -605,7 +613,10 @@ const (
 	// 2026-12-08 日志：09:36 连续 3 次 3s 超时把短广播窗耗光，第 4 次对象已消失；
 	// 而 10:19 成功的那次 Connect 在 1s 内返回。说明 3s 超时没有收益，只是少了一倍重试机会。
 	// 改成 2s×6：总时长基本不变，但窗口内的尝试次数翻倍。
-	connectAttemptTimeout = 2 * time.Second
+	// 2026-12-11：成功 Connect 实测 <1s；超时后的 2.5s 宽限期承担了 403 次救回
+	// （其中 98% 在 2s 内完成）。把本地超时 2s→1.5s，失败一次少烧 0.5s，
+	// 而本来 1.5~2s 才返回的握手会走进宽限期被接住，不会丢。
+	connectAttemptTimeout = 1500 * time.Millisecond
 	connectAttempts       = 6
 	// 2026-12-09：context deadline exceeded 只是本地不再等，BlueZ 侧 Connect 可能
 	// 仍在进行；旧逻辑立刻 Disconnect 会把本来能成的连接硬掐断。超时后先给一段
@@ -727,7 +738,7 @@ func (b *BLE) ConnectDevice(path dbus.ObjectPath) (dbus.ObjectPath, error) {
 		path = ""
 		if consecutiveFails%connectReconnectAfter == 0 {
 			logf("  连续 %d 次连接失败，重建 DBus 连接清除 pending", consecutiveFails)
-			b.reconnect()
+			b.reconnect(false) // 会话中：保持扫描关闭，否则边扫边连必失败
 		}
 		time.Sleep(200 * time.Millisecond)
 	}

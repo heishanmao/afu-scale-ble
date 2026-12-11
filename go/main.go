@@ -748,7 +748,7 @@ func main() {
 			// 避免等待期间再堆新的 pending。
 			if dbusFails >= 1 || strings.Contains(err.Error(), "maximum number of pending") {
 				logf("DBus 连接疑似堵塞（连续 %d 次失败），重建连接自愈", dbusFails)
-				ble.reconnect()
+				ble.reconnect(true) // 主循环：恢复扫描继续监听
 				dbusFails = 0
 				time.Sleep(1 * time.Second)
 			}
