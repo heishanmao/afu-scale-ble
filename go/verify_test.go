@@ -51,7 +51,7 @@ func jsonStr(v interface{}) string {
 
 // TestEncodeReferenceWeight 验证参考体重编码：74.25kg -> 字节10-11 = 0x1D01 (7425)
 func TestEncodeReferenceWeight(t *testing.T) {
-	user := UserInfo{Age: 30, Height: 170, Sex: "male", Unit: 0}
+	user := UserInfo{Age: 35, Height: 174, Sex: "male", Unit: 0}
 	packets := encodeTimeAndUserInfo27(39, 1, user, 74.25, 0)
 	if len(packets) != 1 {
 		t.Fatalf("期望 1 个包，实际 %d", len(packets))
@@ -70,8 +70,8 @@ func TestEncodeReferenceWeight(t *testing.T) {
 	if weight != 7425 {
 		t.Fatalf("参考体重字节应为 7425(0x1D01)，实际 %d (bytes 10-11=%X%X)", weight, pkt[10], pkt[11])
 	}
-	if pkt[12] != 30 {
-		t.Fatalf("年龄字节应为 30(0x1E)，实际 %d", pkt[12])
+	if pkt[12] != 35 {
+		t.Fatalf("年龄字节应为 35(0x23)，实际 %d", pkt[12])
 	}
 	if pkt[13] != 1 {
 		t.Fatalf("性别字节应为 1(male)，实际 %d", pkt[13])
